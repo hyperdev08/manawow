@@ -18,10 +18,12 @@ caster when ``AFLAG_CASTER`` is *not* set, and optional ``max duration`` /
 """
 from __future__ import annotations
 
+import random
 import struct
 import time
 
 from src.protocol.opcodes import Opcodes
+from src.world import creature
 from src.world import login_packets
 from src.world import object_update
 from src.world import spells
@@ -48,6 +50,18 @@ AFLAG_NEGATIVE = 0x80
 
 PERMANENT_AURA_SECONDS = 10 * 365 * 24 * 3600
 
+# Effects that carry ``EffectApplyAuraName``: plain auras plus every area-aura
+# variant.  They share the component/target-pattern rules.
+AURA_EFFECT_TYPES = frozenset((
+    spells.SPELL_EFFECT_APPLY_AURA,
+    spells.SPELL_EFFECT_APPLY_AREA_AURA_PARTY,
+    spells.SPELL_EFFECT_APPLY_AREA_AURA_RAID,
+    spells.SPELL_EFFECT_APPLY_AREA_AURA_PET,
+    spells.SPELL_EFFECT_APPLY_AREA_AURA_FRIEND,
+    spells.SPELL_EFFECT_APPLY_AREA_AURA_ENEMY,
+    spells.SPELL_EFFECT_APPLY_AREA_AURA_OWNER,
+))
+
 # Every aura type this module can turn into a simulation modifier or a piece of
 # state.  Aura types not listed here are still stored (so they can be dispelled
 # and shown to the client), but they carry no server-side effect yet.
@@ -58,6 +72,27 @@ SUPPORTED_AURA_TYPES = frozenset((
     spells.SPELL_AURA_MOD_FEAR,
     spells.SPELL_AURA_PERIODIC_DAMAGE,
     spells.SPELL_AURA_PERIODIC_HEAL,
+    spells.SPELL_AURA_OBS_MOD_HEALTH,
+    spells.SPELL_AURA_MOD_REGEN,
+    spells.SPELL_AURA_MOD_POWER_REGEN,
+    spells.SPELL_AURA_PERIODIC_DAMAGE_PERCENT,
+    spells.SPELL_AURA_MOD_HEALTH_REGEN_IN_COMBAT,
+    spells.SPELL_AURA_MOD_SCALE,
+    spells.SPELL_AURA_MOD_BASE_RESISTANCE_PCT,
+    spells.SPELL_AURA_MOD_SHIELD_BLOCKVALUE,
+    spells.SPELL_AURA_MOD_SKILL,
+    spells.SPELL_AURA_MOD_TAUNT,
+    spells.SPELL_AURA_MOD_STEALTH,
+    spells.SPELL_AURA_MOD_DETECT,
+    spells.SPELL_AURA_MOD_INVISIBILITY,
+    spells.SPELL_AURA_MOD_INVISIBILITY_DETECT,
+    spells.SPELL_AURA_PROC_TRIGGER_DAMAGE,
+    spells.SPELL_AURA_MOD_DISARM,
+    spells.SPELL_AURA_MOUNTED,
+    spells.SPELL_AURA_MOD_INCREASE_MOUNTED_SPEED,
+    spells.SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED,
+    spells.SPELL_AURA_ADD_TARGET_TRIGGER,
+    spells.SPELL_AURA_FORCE_REACTION,
     spells.SPELL_AURA_MOD_ATTACKSPEED,
     spells.SPELL_AURA_MOD_STUN,
     spells.SPELL_AURA_MOD_DAMAGE_DONE,
@@ -115,7 +150,23 @@ SUPPORTED_AURA_TYPES = frozenset((
     spells.SPELL_AURA_HASTE_SPELLS,
     spells.SPELL_AURA_MECHANIC_DURATION_MOD,
     spells.SPELL_AURA_MOD_MECHANIC_DAMAGE_TAKEN_PERCENT,
+    spells.SPELL_AURA_ABILITY_PERIODIC_CRIT,
+    spells.SPELL_AURA_PROC_TRIGGER_SPELL,
+    spells.SPELL_AURA_ADD_FLAT_MODIFIER,
+    spells.SPELL_AURA_ADD_PCT_MODIFIER,
+    spells.SPELL_AURA_MOD_RATING,
+    spells.SPELL_AURA_MELEE_SLOW,
 ))
+
+# ``SPELL_AURA_MOD_RATING`` uses the 3.3.5 CombatRating id as its misc value.
+_RATING_AURA_FIELDS = {
+    1: "defense", 2: "dodge", 3: "parry", 4: "block",
+    5: "hit", 6: "hit", 7: "hit",
+    8: "crit", 9: "crit", 10: "crit",
+    14: "resilience", 15: "resilience", 16: "resilience",
+    17: "haste", 18: "haste", 19: "haste",
+    23: "expertise", 24: "armor_penetration",
+}
 
 # State-only auras: their amount is irrelevant for the simulation.
 STATE_AURA_TYPES = frozenset((
@@ -237,6 +288,9 @@ class AurasMixin:
         else:
             amount = int(template.effect_value(index, caster_level,
                                                combo_points))
+            if (aura_type == spells.SPELL_AURA_PROC_TRIGGER_SPELL
+                    and amount <= 0):
+                amount = 100
             if aura_type not in (spells.SPELL_AURA_MOD_DECREASE_SPEED,
                                  spells.SPELL_AURA_MOD_INCREASE_SPEED,
                                  spells.SPELL_AURA_MOD_DAMAGE_DONE,
@@ -244,7 +298,12 @@ class AurasMixin:
                                  spells.SPELL_AURA_MOD_DAMAGE_PERCENT_DONE,
                                  spells.SPELL_AURA_MOD_DAMAGE_PERCENT_TAKEN,
                                  spells.SPELL_AURA_DAMAGE_SHIELD,
-                                 spells.SPELL_AURA_REFLECT_SPELLS) \
+                                 spells.SPELL_AURA_REFLECT_SPELLS,
+                                 spells.SPELL_AURA_MOD_REGEN,
+                                 spells.SPELL_AURA_MOD_POWER_REGEN,
+                                 spells.SPELL_AURA_MOD_DISARM,
+                                 spells.SPELL_AURA_MOD_TAUNT,
+                                 spells.SPELL_AURA_MOUNTED) \
                     and amount == 0:
                 return None
         return {
@@ -254,6 +313,8 @@ class AurasMixin:
             "misc_b": int(effect.get("misc_value_b") or 0),
             "amplitude": int(effect.get("amplitude") or 0),
             "trigger_spell": int(effect.get("trigger_spell") or 0),
+            "class_mask": tuple(effect.get("class_mask") or (0, 0, 0)),
+            "family": int(getattr(template, "spell_family", 0) or 0),
             "index": int(index),
         }
 
@@ -269,7 +330,7 @@ class AurasMixin:
                    int(effect.get("target_b") or 0))
         components = []
         for index, other in enumerate(template.effects):
-            if int(other.get("effect") or 0) != spells.SPELL_EFFECT_APPLY_AURA:
+            if int(other.get("effect") or 0) not in AURA_EFFECT_TYPES:
                 continue
             if (int(other.get("target_a") or 0),
                     int(other.get("target_b") or 0)) != pattern:
@@ -278,6 +339,24 @@ class AurasMixin:
                 template, other, index, caster_level, combo_points)
             if component is not None:
                 components.append(component)
+        # Drink spells keep the real value on ``PERIODIC_DUMMY`` and a zero
+        # ``MOD_POWER_REGEN`` aura.  TrinityCore copies the dummy amount into
+        # the regen aura when the aura is applied.
+        dummy_amount = 0
+        for index, other in enumerate(template.effects):
+            if int(other.get("apply_aura") or 0) != \
+                    spells.SPELL_AURA_PERIODIC_DUMMY:
+                continue
+            dummy_amount = max(
+                dummy_amount,
+                int(template.effect_value(
+                    index, caster_level, combo_points)))
+        if dummy_amount > 0:
+            for component in components:
+                if component["type"] in (spells.SPELL_AURA_MOD_REGEN,
+                                         spells.SPELL_AURA_MOD_POWER_REGEN) \
+                        and int(component["amount"]) == 0:
+                    component["amount"] = dummy_amount
         return components
 
     # ------------------------------------------------------------------
@@ -298,6 +377,9 @@ class AurasMixin:
             duration_ms = spells.spell_duration_ms(
                 self.config.database.world_path, template.duration_index,
                 caster_level)
+        if (duration_ms > 0 and hasattr(self, "_spell_mod_value")):
+            duration_ms = max(1, int(self._spell_mod_value(
+                template, spells.SPELLMOD_DURATION, duration_ms)))
         if duration_ms < 0 or (duration_ms == 0 and template.is_passive()):
             duration_ms = PERMANENT_AURA_SECONDS * 1000
         if duration_ms <= 0:
@@ -398,6 +480,25 @@ class AurasMixin:
             entries.append(entry)
         self._normalise_aura_slots(entries)
 
+        if target_kind == "creature":
+            for component in components:
+                if component["type"] != spells.SPELL_AURA_MOD_TAUNT:
+                    continue
+                low = self._creature_low(target_guid)
+                if hasattr(self, "_aggro_creature"):
+                    self._aggro_creature(int(low))
+                manager = (self._creature_combat_manager()
+                           if hasattr(self, "_creature_combat_manager")
+                           else None)
+                duration = max(0.1, duration_ms / 1000.0)
+                if manager is not None:
+                    manager.taunt(int(low), int(caster_guid), duration)
+                else:
+                    state = self._get_combat_state()["aggro"].get(int(low))
+                    if state is not None:
+                        state["taunt_target"] = int(caster_guid)
+                        state["taunt_until"] = time.monotonic() + duration
+
         if target_kind == "player":
             await self._refresh_player_auras()
         else:
@@ -451,13 +552,25 @@ class AurasMixin:
             (UNIT_FLAG_CONFUSED, "confused"),
             (UNIT_FLAG_SILENCED, "silenced"),
             (UNIT_FLAG_PACIFIED, "pacified"),
+            (UNIT_FLAG_DISARMED, "disarmed"),
         ):
             if mods[key]:
                 flags |= bit
             else:
                 flags &= ~bit
+        base_scale = 1.0
+        if "scale" in spawn.keys():
+            try:
+                base_scale = float(spawn["scale"] or 1.0)
+            except (TypeError, ValueError):
+                base_scale = 1.0
         await self._send_creature_fields(
-            int(low_guid), {F.UNIT_FIELD_FLAGS: flags})
+            int(low_guid), {
+                F.UNIT_FIELD_FLAGS: flags,
+                F.OBJECT_FIELD_SCALE_X: object_update.float_bits(
+                    max(0.01, base_scale * float(
+                        mods.get("scale_mult", 1.0) or 1.0))),
+            })
 
     async def _tick_auras(self, now: float) -> None:
         """Expire player and creature auras and tell the client about it."""
@@ -495,12 +608,67 @@ class AurasMixin:
             elif entries:
                 entries.clear()
                 await self._sync_creature_flags(low)
+            if removed:
+                self._fade_taunt_auras(low, removed)
             for aura in removed:
                 self._remove_dots_for_aura(
                     "creature", low, int(aura["spell_id"]))
                 await self._send_aura_update("creature", low, aura, remove=True)
         if changed:
             await self._refresh_player_auras()
+
+    async def _remove_creature_aura_spell(self, low_guid: int,
+                                          spell_id: int) -> None:
+        """Remove every aura one spell applied to a creature from this session."""
+        low = int(low_guid)
+        entries = self._get_combat_state().get(
+            "creature_auras", {}).get(low, [])
+        removed = [aura for aura in entries
+                   if int(aura.get("spell_id") or 0) == int(spell_id)]
+        if not removed:
+            return
+        for aura in removed:
+            entries.remove(aura)
+            self._remove_dots_for_aura(
+                "creature", low, int(spell_id))
+            await self._send_aura_update("creature", low, aura, remove=True)
+        self._normalise_aura_slots(entries)
+        if hasattr(self, "_sync_creature_flags"):
+            await self._sync_creature_flags(low)
+
+    async def _remove_player_aura_spell(self, spell_id: int) -> None:
+        """Remove every aura on the player created by one spell."""
+        entries = self._get_combat_state().get("auras", [])
+        removed = [aura for aura in entries
+                   if int(aura.get("spell_id") or 0) == int(spell_id)]
+        if not removed:
+            return
+        for aura in removed:
+            entries.remove(aura)
+            self._remove_dots_for_aura(
+                "player", int(self.player_guid), int(spell_id))
+            await self._send_aura_update(
+                "player", int(self.player_guid), aura, remove=True)
+        self._normalise_aura_slots(entries)
+        await self._refresh_player_auras()
+
+    def _fade_taunt_auras(self, low_guid: int, removed: list) -> None:
+        manager = (self._creature_combat_manager()
+                   if hasattr(self, "_creature_combat_manager") else None)
+        for aura in removed:
+            if not any(int(component.get("type") or 0) ==
+                       spells.SPELL_AURA_MOD_TAUNT
+                       for component in aura.get("components", ())):
+                continue
+            caster_guid = int(aura.get("caster_guid") or 0)
+            if manager is not None:
+                manager.taunt_fade(int(low_guid), caster_guid)
+            else:
+                state = self._get_combat_state()["aggro"].get(int(low_guid))
+                if state is not None and int(
+                        state.get("taunt_target") or 0) == caster_guid:
+                    state["taunt_target"] = 0
+                    state["taunt_until"] = 0.0
 
     def _remove_dots_for_aura(self, target_kind: str, target_guid: int,
                               spell_id: int) -> None:
@@ -584,6 +752,11 @@ class AurasMixin:
             "melee_haste": 0.0,
             "ranged_haste": 0.0,
             "spell_haste": 0.0,
+            "ratings": {
+                "defense": 0, "dodge": 0, "parry": 0, "block": 0,
+                "hit": 0, "crit": 0, "haste": 0, "resilience": 0,
+                "expertise": 0, "armor_penetration": 0,
+            },
             "damage_done_flat": {},
             "damage_done_pct": {},
             "damage_taken_flat": {},
@@ -592,6 +765,28 @@ class AurasMixin:
             "reflect": False,
             "spell_penetration": 0,
             "health_regen_pct": 0.0,
+            "health_regen": 0.0,
+            "health_regen_combat": 0.0,
+            "pet_talent_points": 0,
+            "periodic_crit": False,
+            "power_regen": {},
+            "scale_mult": 1.0,
+            "base_resistances_pct": {
+                "armor": 0.0,
+                **{school: 0.0 for _bit, school in
+                   spells.RESISTANCE_AURA_SCHOOLS},
+            },
+            "block_value": 0,
+            "skills": {},
+            "disarmed": False,
+            "mounted": 0,
+            "mounted_speed": 0.0,
+            "flight_speed": 0.0,
+            "stealth": 0,
+            "stealth_detect": 0,
+            "invisibility": {},
+            "invisibility_detect": {},
+            "force_reactions": {},
             "absorb": [],
             "school_immune": 0,
             "damage_immune": 0,
@@ -692,6 +887,16 @@ class AurasMixin:
                             mods["resistances_pct"][school] += amount
                 elif aura_type == spells.SPELL_AURA_MOD_ATTACK_POWER:
                     mods["attack_power"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_PET_TALENT_POINTS:
+                    mods["pet_talent_points"] += amount
+                elif aura_type == spells.SPELL_AURA_ABILITY_PERIODIC_CRIT:
+                    mods["periodic_crit"] = True
+                elif aura_type == spells.SPELL_AURA_MOD_RATING:
+                    field = _RATING_AURA_FIELDS.get(misc)
+                    if field:
+                        mods["ratings"][field] += amount
+                elif aura_type == spells.SPELL_AURA_MELEE_SLOW:
+                    mods["melee_haste"] -= amount
                 elif aura_type == spells.SPELL_AURA_MOD_ATTACK_POWER_PCT:
                     mods["attack_power_pct"] += amount
                 elif aura_type == spells.SPELL_AURA_MOD_RANGED_ATTACK_POWER:
@@ -765,6 +970,48 @@ class AurasMixin:
                     mods["spell_penetration"] += max(0, amount)
                 elif aura_type == spells.SPELL_AURA_MOD_HEALTH_REGEN_PERCENT:
                     mods["health_regen_pct"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_REGEN:
+                    mods["health_regen"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_HEALTH_REGEN_IN_COMBAT:
+                    mods["health_regen_combat"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_POWER_REGEN:
+                    mods["power_regen"][misc] = (
+                        mods["power_regen"].get(misc, 0) + amount)
+                elif aura_type == spells.SPELL_AURA_MOD_SCALE:
+                    mods["scale_mult"] *= max(
+                        0.01, 1.0 + float(amount) / 100.0)
+                elif aura_type == spells.SPELL_AURA_MOD_BASE_RESISTANCE_PCT:
+                    if misc & 1:
+                        mods["base_resistances_pct"]["armor"] += amount
+                    for bit, school in spells.RESISTANCE_AURA_SCHOOLS:
+                        if misc & bit:
+                            mods["base_resistances_pct"][school] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_SHIELD_BLOCKVALUE:
+                    mods["block_value"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_SKILL:
+                    mods["skills"][misc] = (
+                        mods["skills"].get(misc, 0) + amount)
+                elif aura_type == spells.SPELL_AURA_MOD_DISARM:
+                    mods["disarmed"] = True
+                elif aura_type == spells.SPELL_AURA_MOUNTED:
+                    mods["mounted"] = misc
+                elif aura_type == spells.SPELL_AURA_MOD_INCREASE_MOUNTED_SPEED:
+                    mods["mounted_speed"] += amount
+                elif aura_type == \
+                        spells.SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED:
+                    mods["flight_speed"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_STEALTH:
+                    mods["stealth"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_DETECT:
+                    mods["stealth_detect"] += amount
+                elif aura_type == spells.SPELL_AURA_MOD_INVISIBILITY:
+                    mods["invisibility"][misc] = max(
+                        mods["invisibility"].get(misc, 0), amount)
+                elif aura_type == spells.SPELL_AURA_MOD_INVISIBILITY_DETECT:
+                    mods["invisibility_detect"][misc] = max(
+                        mods["invisibility_detect"].get(misc, 0), amount)
+                elif aura_type == spells.SPELL_AURA_FORCE_REACTION:
+                    mods["force_reactions"][misc] = amount
                 elif aura_type == spells.SPELL_AURA_SCHOOL_ABSORB:
                     mods["absorb"].append(aura)
                 elif aura_type == spells.SPELL_AURA_SCHOOL_IMMUNITY:
@@ -788,6 +1035,70 @@ class AurasMixin:
 
     def _player_aura_mods(self) -> dict:
         return self._aura_mods(self._get_combat_state().get("auras", ()))
+
+    async def _proc_trigger_auras(self, attacker_guid: int) -> None:
+        """Roll reactive ``SPELL_AURA_PROC_TRIGGER_SPELL`` auras.
+
+        The hook is called while the player is taking damage; the triggered
+        spell is aimed back at the attacker (or at the player when no attacker
+        guid is known).
+        """
+        if not hasattr(self, "_cast_triggered"):
+            return
+        target = int(attacker_guid or self.player_guid or 0)
+        path = self.config.database.world_path
+        for aura in list(self._get_combat_state().get("auras", ())):
+            for component in aura.get("components", ()):
+                component_type = int(component.get("type") or 0)
+                if component_type == spells.SPELL_AURA_PROC_TRIGGER_SPELL:
+                    chance = int(component.get("amount") or 0)
+                    if chance <= 0 or random.uniform(0.0, 100.0) >= chance:
+                        continue
+                    triggered = int(component.get("trigger_spell") or 0)
+                    if triggered:
+                        await self._cast_triggered(triggered, target)
+                elif component_type == spells.SPELL_AURA_PROC_TRIGGER_DAMAGE:
+                    amount = int(component.get("amount") or 0)
+                    if amount <= 0:
+                        continue
+                    template = spells.get_spell_template(
+                        path, int(aura.get("spell_id") or 0))
+                    if template is not None and hasattr(
+                            self, "_deal_spell_damage"):
+                        await self._deal_spell_damage(
+                            target, amount, int(template.school) or 1,
+                            template, int(self.player_guid))
+
+    async def _do_target_trigger_auras(self, template,
+                                       target_guid: int) -> None:
+        """``SPELL_AURA_ADD_TARGET_TRIGGER`` on a spell hit."""
+        if not hasattr(self, "_cast_triggered"):
+            return
+        family = int(getattr(template, "spell_family", 0) or 0)
+        flags = tuple(getattr(template, "spell_family_flags", (0, 0, 0))
+                      or (0, 0, 0))
+        for aura in list(self._get_combat_state().get("auras", ())):
+            for component in aura.get("components", ()):
+                if int(component.get("type") or 0) != \
+                        spells.SPELL_AURA_ADD_TARGET_TRIGGER:
+                    continue
+                component_family = int(component.get("family") or 0)
+                if component_family and family and \
+                        component_family != family:
+                    continue
+                mask = tuple(component.get("class_mask") or (0, 0, 0))
+                if any(mask):
+                    matched = any(
+                        int(mask[i]) & int(flags[i])
+                        for i in range(min(3, len(mask), len(flags))))
+                    if not matched:
+                        continue
+                chance = int(component.get("amount") or 0)
+                if chance <= 0 or random.uniform(0.0, 100.0) >= chance:
+                    continue
+                triggered = int(component.get("trigger_spell") or 0)
+                if triggered:
+                    await self._cast_triggered(triggered, target_guid)
 
     def _creature_aura_mods(self, low_guid: int) -> dict:
         entries = self._get_combat_state().get(
@@ -829,7 +1140,8 @@ class AurasMixin:
         if spell_id and lockouts:
             template = spells.get_spell_template(
                 self.config.database.world_path, int(spell_id))
-            school = int(template.school) if template is not None else 0
+            school = spells.school_mask(
+            template.school) if template is not None else 0
             now = time.monotonic()
             for mask, until in lockouts.items():
                 if until > now and int(mask) & (school or 1):
@@ -859,7 +1171,7 @@ class AurasMixin:
         """Check school/mechanic/effect immunity on a target."""
         mods = (self._player_aura_mods() if target_kind == "player"
                 else self._creature_aura_mods(self._creature_low(target_guid)))
-        school = int(template.school) or 1
+        school = spells.school_mask(template.school) or 1
         if mods["school_immune"] & school or mods["damage_immune"] & school:
             return True
         mechanic = template.cc_mechanic(effect)
@@ -951,6 +1263,20 @@ class AurasMixin:
             value = int(value * (1.0 + pct / 100.0))
         return max(0, value)
 
+    def _creature_damage_done_modifier(self, low_guid: int, school: int,
+                                       damage: float) -> float:
+        """``Unit::MeleeDamageBonusDone`` using a creature's aura state."""
+        mods = self._creature_aura_mods(int(low_guid))
+        school_name = self._school_name(school)
+        flat = int(mods["damage_done_flat"].get("all", 0))
+        flat += int(mods["damage_done_flat"].get(school_name, 0))
+        pct = float(mods["damage_done_pct"].get("all", 0.0))
+        pct += float(mods["damage_done_pct"].get(school_name, 0.0))
+        value = max(0.0, float(damage) + flat)
+        if pct:
+            value *= 1.0 + pct / 100.0
+        return max(0.0, value)
+
     # ------------------------------------------------------------------
     # Player packets / derived stats
     # ------------------------------------------------------------------
@@ -964,6 +1290,8 @@ class AurasMixin:
         self._apply_combat_stats()
         fields = object_update.build_combat_stats_values(self.character)
         fields.update(self._derived_player_fields())
+        fields[F.OBJECT_FIELD_SCALE_X] = object_update.float_bits(
+            float(self.character.get("object_scale", 1.0) or 1.0))
         await self._send_player_fields(fields)
 
         mods = self._player_aura_mods()
@@ -980,6 +1308,8 @@ class AurasMixin:
             flags |= UNIT_FLAG_SILENCED
         if mods["pacified"]:
             flags |= UNIT_FLAG_PACIFIED
+        if mods["disarmed"]:
+            flags |= UNIT_FLAG_DISARMED
         # Kept from the current flags: UNIT_FLAG_LOOTING and the taxi-flight
         # flags (REMOVE_CLIENT_CONTROL | TAXI_FLIGHT | MOUNT), which auras do
         # not own.
@@ -1000,13 +1330,52 @@ class AurasMixin:
             )
         state["stunned"] = bool(mods["stunned"])
 
-        speed = round(PLAYER_RUN_SPEED * mods["speed_mult"], 3)
+        mount_display = 0
+        if mods["mounted"]:
+            template = creature.get_creature_template(
+                self.config.database.world_path, int(mods["mounted"]))
+            if template is not None:
+                for column in ("display_id", "display_id1"):
+                    if column in template.keys():
+                        mount_display = int(template[column] or 0)
+                        if mount_display:
+                            break
+        if mount_display != int(state.get("mount_display", 0) or 0):
+            state["mount_display"] = mount_display
+            await self._send_player_fields({
+                F.UNIT_FIELD_MOUNTDISPLAYID: mount_display})
+
+        speed_mult = float(mods["speed_mult"])
+        if mods["mounted"]:
+            speed_mult *= 1.0 + float(mods["mounted_speed"]) / 100.0
+        speed = round(PLAYER_RUN_SPEED * speed_mult, 3)
         if abs(speed - float(state.get("speed", PLAYER_RUN_SPEED))) > 0.01:
             state["speed"] = speed
             await self.send_packet(
                 Opcodes.SMSG_FORCE_RUN_SPEED_CHANGE,
                 login_packets.build_force_run_speed(self.player_guid, speed),
             )
+
+        flight_speed = round(
+            7.0 * (1.0 + float(mods["flight_speed"]) / 100.0), 3)
+        if abs(flight_speed - float(state.get("flight_speed", 7.0))) > 0.01:
+            state["flight_speed"] = flight_speed
+            await self.send_packet(
+                Opcodes.SMSG_FORCE_FLIGHT_SPEED_CHANGE,
+                spells.pack_guid(int(self.player_guid))
+                + struct.pack("<If", 0, flight_speed),
+            )
+
+        forced = sorted(
+            (int(faction), int(rank))
+            for faction, rank in (mods["force_reactions"] or {}).items())
+        if forced != state.get("forced_reactions", []):
+            state["forced_reactions"] = forced
+            payload = struct.pack("<I", len(forced))
+            for faction, rank in forced:
+                payload += struct.pack("<Ii", faction, rank)
+            await self.send_packet(
+                Opcodes.SMSG_SET_FORCED_REACTIONS, payload)
 
     def _aura_packet_flags(self, entry: dict, target_guid: int) -> int:
         flags = 0

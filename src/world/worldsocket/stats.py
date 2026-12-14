@@ -9,6 +9,7 @@ import time
 from src.common.db_io import run_db_write
 from src.protocol.opcodes import Opcodes
 from src.world import character_db
+from src.world import combat_ratings as CR
 from src.world import login_packets
 from src.world import object_update
 from src.world import spells
@@ -275,7 +276,8 @@ class StatsMixin:
         """
         # Equipment or level changed: the next swing must reread the weapon
         # rows instead of using the session's cached values.
-        for attribute in ("_weapon_stats_cache", "_weapon_proc_cache"):
+        for attribute in ("_weapon_stats_cache", "_weapon_proc_cache",
+                          "_weapon_meta_cache"):
             cache = getattr(self, attribute, None)
             if cache is not None:
                 cache.clear()
@@ -288,6 +290,7 @@ class StatsMixin:
             race, char_class, level)
         if stats is None:
             stats = {"str": 0, "agi": 0, "sta": 0, "inte": 0, "spi": 0}
+        create_stats = dict(stats)
 
         # Equipped items contribute exactly like the item auras CMaNGOS applies
         # in ``Player::_ApplyItemMods``: primary attributes (which then feed the
@@ -391,12 +394,22 @@ class StatsMixin:
 
         # ``Player::UpdateArmor``: item armor plus twice the final agility.
         agility = int(stats.get("agi", 0) or 0)
-        armor = int(item_totals.get("armor", 0) or 0) + agility * 2
+        base_armor = agility * 2
+        if aura_mods:
+            # ``SPELL_AURA_MOD_BASE_RESISTANCE_PCT`` only multiplies the
+            # agility-derived base armor, not the equipped armor.
+            base_armor = int(base_armor * (
+                1.0 + float(
+                    aura_mods["base_resistances_pct"].get("armor", 0.0)
+                    or 0.0) / 100.0))
+        armor = int(item_totals.get("armor", 0) or 0) + base_armor
         if aura_mods:
             armor += int(aura_mods["armor"] or 0)
             armor = int(armor * (
                 1.0 + float(aura_mods.get("armor_pct", 0.0) or 0.0) / 100.0))
         self.character["armor"] = armor
+        self.character["object_scale"] = float(
+            (aura_mods.get("scale_mult", 1.0) if aura_mods else 1.0) or 1.0)
         for school in ("holy", "fire", "nature", "frost", "shadow", "arcane"):
             value = int(item_totals.get(school, 0) or 0)
             if aura_mods:
@@ -429,26 +442,67 @@ class StatsMixin:
                 / 100.0))
         self.character["ranged_attack_power"] = ranged_ap
 
-        # Combat ratings and derived chances.  Ratings are converted with a
-        # flat 15 points per percent (the level-60-ish ratio) because the full
-        # ``GtCombatRatings`` curve is not imported; the result is still a
-        # consistent, gear-driven table rather than fixed 5%/10%.
-        hit_rating = int(item_totals.get("hit_rating", 0) or 0)
-        crit_rating = int(item_totals.get("crit_rating", 0) or 0)
-        haste_rating = int(item_totals.get("haste_rating", 0) or 0)
+        # Combat ratings and derived chances.  All conversions use the
+        # level-scaled ``gtCombatRatings`` curves and the per-class
+        # ``gtOCTClassCombatRatingScalar`` factors, like CMaNGOS
+        # ``Player::GetRatingMultiplier``.
+        path = self.config.database.world_path
+        aura_ratings = ((aura_mods.get("ratings") or {})
+                        if aura_mods else {})
+
+        def rating_bonus(rating_type: int, rating: int) -> float:
+            return CR.rating_bonus(
+                path, rating_type, int(rating or 0), level, char_class)
+
+        hit_rating = int(item_totals.get("hit_rating", 0) or 0) + int(
+            aura_ratings.get("hit", 0) or 0)
+        crit_rating = int(item_totals.get("crit_rating", 0) or 0) + int(
+            aura_ratings.get("crit", 0) or 0)
+        haste_rating = int(item_totals.get("haste_rating", 0) or 0) + int(
+            aura_ratings.get("haste", 0) or 0)
+        dodge_rating = int(item_totals.get("dodge_rating", 0) or 0) + int(
+            aura_ratings.get("dodge", 0) or 0)
+        parry_rating = int(item_totals.get("parry_rating", 0) or 0) + int(
+            aura_ratings.get("parry", 0) or 0)
+        block_rating = int(item_totals.get("block_rating", 0) or 0) + int(
+            aura_ratings.get("block", 0) or 0)
+        resilience = int(
+            item_totals.get("resilience", 0) or 0) + int(
+                aura_ratings.get("resilience", 0) or 0)
+        armor_penetration = int(
+            item_totals.get("armor_penetration", 0) or 0) + int(
+                aura_ratings.get("armor_penetration", 0) or 0)
+        expertise_rating = int(
+            item_totals.get("expertise", 0) or 0) + int(
+                aura_ratings.get("expertise", 0) or 0)
+        defense_rating = int(
+            item_totals.get("defense_rating", 0) or 0) + int(
+                aura_ratings.get("defense", 0) or 0)
+
         self.character["hit_rating"] = hit_rating
         self.character["crit_rating"] = crit_rating
         self.character["haste_rating"] = haste_rating
-        self.character["resilience"] = int(item_totals.get("resilience", 0) or 0)
-        self.character["armor_penetration"] = int(
-            item_totals.get("armor_penetration", 0) or 0)
-        self.character["expertise"] = int(
-            item_totals.get("expertise", 0) or 0)
-        self.character["defense_rating"] = int(
-            item_totals.get("defense_rating", 0) or 0)
+        self.character["resilience"] = resilience
+        self.character["armor_penetration"] = armor_penetration
+        self.character["defense_rating"] = defense_rating
+        self.character["expertise"] = int(rating_bonus(
+            CR.CR_EXPERTISE, expertise_rating))
+        self.character["armor_penetration_pct"] = rating_bonus(
+            CR.CR_ARMOR_PENETRATION, armor_penetration)
+        self.character["resilience_pct"] = rating_bonus(
+            CR.CR_CRIT_TAKEN_MELEE, resilience)
+        self.character["defense_skill_bonus"] = CR.rating_to_skill(
+            path, CR.CR_DEFENSE_SKILL, defense_rating, level, char_class)
         self.character["has_shield"] = bool(item_totals.get("shield", 0))
-        self.character["block_value"] = int(
-            item_totals.get("block_value", 0) or 0)
+
+        strength = int(stats.get("str", 0) or 0)
+        flat_block = int(item_totals.get("block_value", 0) or 0)
+        if aura_mods:
+            flat_block += int(aura_mods.get("block_value", 0) or 0)
+        self.character["block_value"] = max(
+            flat_block,
+            int(max(0.0, flat_block + strength * 0.5 - 10.0)))
+
         self.character["spell_power"] = int(
             item_totals.get("spell_power", 0) or 0)
         self.character["healing_power"] = int(
@@ -463,38 +517,91 @@ class StatsMixin:
         else:
             self.character["healing_power"] = 0
             self.character["healing_pct"] = 0.0
+
         agility = int(stats.get("agi", 0) or 0)
+        intellect = int(stats.get("inte", 0) or 0)
         aura_hit = float(aura_mods.get("hit", 0.0)) if aura_mods else 0.0
         aura_spell_hit = float(aura_mods.get("spell_hit", 0.0)) \
             if aura_mods else 0.0
         aura_crit = float(aura_mods.get("crit", 0.0)) if aura_mods else 0.0
         aura_spell_crit = float(aura_mods.get("spell_crit", 0.0)) \
             if aura_mods else 0.0
-        self.character["hit_chance"] = min(
-            100.0, 5.0 + hit_rating / 15.0 + aura_hit)
+        aura_dodge = float(aura_mods.get("dodge", 0.0)) if aura_mods else 0.0
+        aura_parry = float(aura_mods.get("parry", 0.0)) if aura_mods else 0.0
+        aura_block = float(aura_mods.get("block", 0.0)) if aura_mods else 0.0
+
+        hit_bonus = rating_bonus(CR.CR_HIT_MELEE, hit_rating) + aura_hit
+        ranged_hit_bonus = rating_bonus(
+            CR.CR_HIT_RANGED, hit_rating) + aura_hit
+        spell_hit_bonus = rating_bonus(
+            CR.CR_HIT_SPELL, hit_rating) + aura_spell_hit
+        self.character["hit_bonus"] = hit_bonus
+        self.character["ranged_hit_bonus"] = ranged_hit_bonus
+        self.character["spell_hit_bonus"] = spell_hit_bonus
+        self.character["hit_chance"] = min(100.0, 5.0 + hit_bonus)
         self.character["spell_hit_chance"] = min(
-            100.0, 5.0 + hit_rating / 15.0 + aura_spell_hit)
-        self.character["crit_chance"] = min(
-            75.0, 5.0 + crit_rating / 15.0 + agility * 0.005 + aura_crit)
-        self.character["spell_crit_chance"] = min(
-            75.0, 5.0 + crit_rating / 15.0 + aura_spell_crit)
-        self.character["dodge_chance"] = min(
-            75.0, 5.0 + int(item_totals.get("dodge_rating", 0) or 0) / 15.0
-            + agility * 0.002 + (float(aura_mods.get("dodge", 0.0))
-                                 if aura_mods else 0.0))
-        self.character["parry_chance"] = min(
-            75.0, 5.0 + int(item_totals.get("parry_rating", 0) or 0) / 15.0
-            + (float(aura_mods.get("parry", 0.0)) if aura_mods else 0.0))
+            100.0, 5.0 + spell_hit_bonus)
+
+        crit_from_agility = CR.melee_crit_from_agility(
+            path, char_class, level, agility)
+        spell_crit_from_intellect = CR.spell_crit_from_intellect(
+            path, char_class, level, intellect)
+        melee_crit = min(75.0, crit_from_agility + aura_crit
+                         + rating_bonus(CR.CR_CRIT_MELEE, crit_rating))
+        ranged_crit = min(75.0, crit_from_agility + aura_crit
+                          + rating_bonus(CR.CR_CRIT_RANGED, crit_rating))
+        spell_crit = min(75.0, spell_crit_from_intellect + aura_spell_crit
+                         + rating_bonus(CR.CR_CRIT_SPELL, crit_rating))
+        self.character["crit_chance"] = melee_crit
+        self.character["offhand_crit_chance"] = melee_crit
+        self.character["ranged_crit_chance"] = ranged_crit
+        self.character["spell_crit_chance"] = spell_crit
+
+        class_index = char_class if 0 <= char_class < CR.MAX_CLASSES else 0
+        base_agility = int(create_stats.get("agi", 0) or 0)
+        extra_agility = max(0, agility - base_agility)
+        dodge_raw = (
+            CR.CLASS_BASE_DODGE[class_index]
+            + CR.dodge_from_agility(path, char_class, level, agility)
+            + aura_dodge
+            + rating_bonus(CR.CR_DODGE, dodge_rating))
+        dodge_diminishing = (
+            CR.dodge_from_agility(path, char_class, level, extra_agility)
+            + rating_bonus(CR.CR_DODGE, dodge_rating))
+        self.character["dodge_chance"] = max(0.0, min(75.0, CR.diminish_avoidance(
+            dodge_raw, dodge_diminishing,
+            CR.AVOIDANCE_DIMINISHING_DODGE_CAP[class_index],
+            CR.AVOIDANCE_DIMINISHING_COEFFICIENT[class_index])))
+
+        parry_raw = (
+            (5.0 if CR.class_can_parry(char_class) else 0.0)
+            + aura_parry
+            + rating_bonus(CR.CR_PARRY, parry_rating))
+        self.character["parry_chance"] = max(0.0, min(75.0, CR.diminish_avoidance(
+            parry_raw, rating_bonus(CR.CR_PARRY, parry_rating),
+            CR.AVOIDANCE_DIMINISHING_PARRY_CAP[class_index],
+            CR.AVOIDANCE_DIMINISHING_COEFFICIENT[class_index])))
+
+        block_raw = (
+            (5.0 if self.character["has_shield"] else 0.0)
+            + aura_block
+            + rating_bonus(CR.CR_BLOCK, block_rating))
         self.character["block_chance"] = (
-            min(75.0, 5.0 + int(item_totals.get("block_rating", 0) or 0) / 15.0
-                + (float(aura_mods.get("block", 0.0)) if aura_mods else 0.0))
+            max(0.0, min(75.0, block_raw))
             if self.character["has_shield"] else 0.0)
-        self.character["melee_haste"] = haste_rating / 15.0 + (
-            float(aura_mods.get("melee_haste", 0.0)) if aura_mods else 0.0)
-        self.character["ranged_haste"] = haste_rating / 15.0 + (
-            float(aura_mods.get("ranged_haste", 0.0)) if aura_mods else 0.0)
-        self.character["spell_haste"] = haste_rating / 15.0 + (
-            float(aura_mods.get("spell_haste", 0.0)) if aura_mods else 0.0)
+
+        self.character["melee_haste"] = (
+            rating_bonus(CR.CR_HASTE_MELEE, haste_rating) + (
+                float(aura_mods.get("melee_haste", 0.0))
+                if aura_mods else 0.0))
+        self.character["ranged_haste"] = (
+            rating_bonus(CR.CR_HASTE_RANGED, haste_rating) + (
+                float(aura_mods.get("ranged_haste", 0.0))
+                if aura_mods else 0.0))
+        self.character["spell_haste"] = (
+            rating_bonus(CR.CR_HASTE_SPELL, haste_rating) + (
+                float(aura_mods.get("spell_haste", 0.0))
+                if aura_mods else 0.0))
         self.character["spell_penetration"] = int(
             item_totals.get("spell_penetration", 0) or 0) + int(
             aura_mods.get("spell_penetration", 0) if aura_mods else 0)
@@ -727,6 +834,9 @@ class StatsMixin:
         if leveled and hasattr(self, "refresh_gameobject_quest_flags"):
             # New quests may unlock: wanted posters become clickable.
             await self.refresh_gameobject_quest_flags()
+        if leveled and hasattr(self, "_send_talents_info"):
+            # A level grants a new talent point.
+            await self._send_talents_info()
         if leveled:
             self.log.info(
                 f"'{self.character['name']}' reached level {level} "
@@ -823,7 +933,8 @@ class StatsMixin:
             int(healer_guid or 0), int(target_guid or 0), float(effective))
 
     async def _damage_player(self, damage: int, source: str,
-                             physical: bool = False) -> None:
+                             physical: bool = False,
+                             attacker_guid: int = 0) -> None:
         """Apply damage to the player and handle death.
 
         ``physical`` marks normal-school melee damage.  ``Unit::DealDamage``
@@ -857,6 +968,9 @@ class StatsMixin:
                 float(channel.get("expires", 0.0)) - 0.5)
         if physical:
             self._gain_rage(amount, dealing=False)
+        if (new_health > 0 and attacker_guid
+                and hasattr(self, "_proc_trigger_auras")):
+            await self._proc_trigger_auras(int(attacker_guid))
         if new_health <= 0:
             await self._on_player_killed(source)
 
@@ -890,6 +1004,13 @@ class StatsMixin:
             await self.dismiss_all_summons()
 
         combat["ghost"] = False
+        # ``Unit::Kill`` removes 10% durability from every equipped item and
+        # tells the client with ``SMSG_DURABILITY_DAMAGE_DEATH``.  Spirit-
+        # healer resurrection adds its separate 25% loss later.
+        if hasattr(self, "_apply_durability_loss"):
+            await self._apply_durability_loss(0.10)
+            await self.send_packet(
+                Opcodes.SMSG_DURABILITY_DAMAGE_DEATH, b"")
         # Persist the corpse, record death state and show the closest
         # graveyard's release marker.
         if hasattr(self, "_record_death"):
@@ -937,18 +1058,31 @@ class StatsMixin:
         power = int(self.character.get("power", max_power))
         in_fight = bool(combat["aggro"]) or combat["auto_attacking"]
         char_class = int(self.character.get("class", 1))
+        aura_mods = (self._player_aura_mods()
+                     if hasattr(self, "_player_aura_mods") else {})
+        power_regen = (aura_mods.get("power_regen") or {}).get(
+            self._power_type(), 0)
+        power_bonus = float(power_regen or 0) / 5.0
 
-        if not in_fight and health < max_health:
+        await self._tick_inebriation(combat, now)
+
+        rate = 0.0
+        if not in_fight:
             # ``Player::Regenerate(POWER_HEALTH)``: out-of-combat health comes
             # from spirit with a small level component and is carried as a
             # fraction between ticks, so low-level characters still heal.
             stats = self.character.get("stats") or {}
             spirit = max(0.0, float(stats.get("spi", 0) or 0))
-            rate = spirit * 0.025 + max(1, int(self.character.get("level", 1))) * 0.05
-            if hasattr(self, "_player_aura_mods"):
-                rate *= 1.0 + float(
-                    self._player_aura_mods().get("health_regen_pct", 0.0)
-                    or 0.0) / 100.0
+            rate = (spirit * 0.025
+                    + max(1, int(self.character.get("level", 1))) * 0.05)
+            rate *= 1.0 + float(
+                aura_mods.get("health_regen_pct", 0.0) or 0.0) / 100.0
+            # Food/drink ``SPELL_AURA_MOD_REGEN`` is stored per 5 seconds.
+            rate += float(aura_mods.get("health_regen", 0.0) or 0.0) / 5.0
+        # Troll's Blood and similar regeneration works in combat too.
+        rate += float(
+            aura_mods.get("health_regen_combat", 0.0) or 0.0) / 2.0
+        if health < max_health and rate > 0.0:
             await self._regenerate_health_over_time(
                 combat, health, max_health, rate, now)
 
@@ -996,7 +1130,7 @@ class StatsMixin:
         elif char_class in self._ENERGY_CLASSES:
             await self._regenerate_over_time(
                 combat, "energy", power, max_power,
-                self._ENERGY_PER_SECOND, now,
+                self._ENERGY_PER_SECOND + power_bonus, now,
             )
         else:
             # CMaNGOS ``Player::Regenerate(POWER_MANA)``: the flat rate the
@@ -1012,7 +1146,7 @@ class StatsMixin:
             flat_rate, interrupted_rate = self._mana_regen_rates()
             rate = interrupted_rate if interrupted else flat_rate
             await self._regenerate_over_time(
-                combat, "mana", power, max_power, rate, now,
+                combat, "mana", power, max_power, rate + power_bonus, now,
             )
 
     def _mana_regen_rates(self) -> tuple[float, float]:
@@ -1070,6 +1204,54 @@ class StatsMixin:
         combat["health_regen_accum"] = accum - whole
         if whole > 0:
             await self._set_player_health(min(max_health, health + whole))
+
+    @staticmethod
+    def _drunken_state(value: int) -> int:
+        if value >= 90:
+            return 3                      # DRUNKEN_SMASHED
+        if value >= 50:
+            return 2                      # DRUNKEN_DRUNK
+        return 1 if value > 0 else 0      # TIPSY / SOBER
+
+    async def _set_drunk_value(self, value: int, item_id: int = 0) -> None:
+        """``Player::SetDrunkValue``: store inebriation and cross thresholds."""
+        if not self.character:
+            return
+        value = max(0, min(100, int(value)))
+        old = int(self.character.get("drunk", 0) or 0)
+        if value == old:
+            return
+        self.character["drunk"] = value
+        gender = int(self.character.get("gender", 0) or 0)
+        await self._send_player_fields({
+            F.PLAYER_BYTES_3: gender | (value << 8)})
+        if self._drunken_state(old) == self._drunken_state(value):
+            return
+        payload = (spells.pack_guid(int(self.player_guid))
+                   + struct.pack("<II", self._drunken_state(value),
+                                 int(item_id or 0)))
+        await self.send_packet(
+            Opcodes.SMSG_CROSSED_INEBRIATION_THRESHOLD, payload)
+        if hasattr(self, "send_packet_to_peers"):
+            await self.send_packet_to_peers(
+                Opcodes.SMSG_CROSSED_INEBRIATION_THRESHOLD, payload)
+
+    async def _tick_inebriation(self, combat: dict, now: float) -> None:
+        """``Player::Update``: sober up one point every nine seconds."""
+        if not self.character:
+            return
+        drunk = int(self.character.get("drunk", 0) or 0)
+        if drunk <= 0:
+            return
+        last = float(combat.get("last_sober") or 0.0)
+        if last <= 0.0:
+            combat["last_sober"] = now
+            return
+        steps = int((now - last) // 9.0)
+        if steps <= 0:
+            return
+        combat["last_sober"] = last + steps * 9.0
+        await self._set_drunk_value(max(0, drunk - steps))
 
     def _gain_rage(self, damage: int, dealing: bool = True,
                    weapon_speed: float = 2.0, crit: bool = False) -> None:

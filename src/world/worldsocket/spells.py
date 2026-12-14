@@ -10,9 +10,11 @@ import time
 from src.common.db_io import run_db_write
 from src.protocol.opcodes import Opcodes
 from src.world import character_db
+from src.world import combat_ratings as CR
 from src.world import creature
 from src.world import databases
 from src.world import gameobject
+from src.world import login_packets
 from src.world import object_update
 from src.world import spells
 
@@ -29,8 +31,11 @@ from .constants import (
     SPELL_FAILED_NO_COMBO_POINTS,
     SPELL_FAILED_NO_POWER,
     SPELL_FAILED_OUT_OF_RANGE,
+    SPELL_FAILED_REAGENTS,
+    SPELL_FAILED_REQUIRES_SPELL_FOCUS,
     SPELL_FAILED_SPELL_IN_PROGRESS,
     SPELL_FAILED_SPELL_UNAVAILABLE,
+    SPELL_FAILED_TOTEM_CATEGORY,
 )
 
 # ``SpellCastTargetFlags`` (3.3.5a SpellDefines.h).  ``SpellCastTargets::Read``
@@ -144,6 +149,24 @@ class SpellsMixin:
         if template is None:
             await self._cast_failed(cast_id, spell_id, SPELL_FAILED_SPELL_UNAVAILABLE)
             return
+        if not await self._has_spell_focus(template):
+            await self._cast_failed(cast_id, spell_id,
+                                    SPELL_FAILED_REQUIRES_SPELL_FOCUS)
+            return
+        if not self._has_spell_tools(template):
+            await self._cast_failed(cast_id, spell_id,
+                                    SPELL_FAILED_TOTEM_CATEGORY)
+            return
+        if not self._has_spell_reagents(template):
+            await self._cast_failed(cast_id, spell_id, SPELL_FAILED_REAGENTS)
+            return
+        if not self._can_store_create_items(template):
+            # ``Spell::CheckCast`` sends an equip error and reports
+            # ``SPELL_FAILED_DONT_REPORT``; the client has no cast to fail.
+            if hasattr(self, "_send_inventory_failure"):
+                await self._send_inventory_failure(
+                    int(getattr(self, "INVENTORY_FULL", 50)))
+            return
         # Auto Shot / Shoot / Throw toggle the ranged auto-attack instead of
         # running a normal spell effect loop.
         if int(template.id) in (75, 2764, 5019):
@@ -178,7 +201,7 @@ class SpellsMixin:
         # and within reach (the spells' range is the interaction distance).
         go_target = bool(target_guid) and gameobject.is_gameobject_guid(target_guid)
         if go_target:
-            reach = max(template.get_range(), gameobject.GAMEOBJECT_USE_DISTANCE)
+            reach = max(self._spell_range(template), gameobject.GAMEOBJECT_USE_DISTANCE)
             if self._usable_gameobject(target_guid, max_distance=reach) is None:
                 await self._cast_failed(cast_id, spell_id, SPELL_FAILED_BAD_TARGETS)
                 return
@@ -198,7 +221,7 @@ class SpellsMixin:
             await self._cast_failed(cast_id, spell_id, SPELL_FAILED_BAD_TARGETS)
             return
         if target_peer is not None and target_peer.character:
-            spell_range = template.get_range()
+            spell_range = self._spell_range(template)
             if spell_range < 49000.0:
                 spell_range = max(spell_range, 0.5)
                 peer_pos = (
@@ -210,7 +233,7 @@ class SpellsMixin:
                                             SPELL_FAILED_OUT_OF_RANGE)
                     return
         if spawn is not None:
-            spell_range = template.get_range()
+            spell_range = self._spell_range(template)
             if spell_range < 49000.0:
                 spell_range = max(spell_range, 0.5)
                 if (self._distance(self._player_position(),
@@ -219,7 +242,7 @@ class SpellsMixin:
                     await self._cast_failed(cast_id, spell_id, SPELL_FAILED_OUT_OF_RANGE)
                     return
         if dest is not None:
-            spell_range = template.get_range()
+            spell_range = self._spell_range(template)
             if spell_range < 49000.0:
                 spell_range = max(spell_range, 0.5)
                 if self._distance(self._player_position(), dest) > spell_range + 0.5:
@@ -351,6 +374,9 @@ class SpellsMixin:
         # ``Spell::finish`` pays the cost (``TakePower``) and only then calls
         # ``SendSpellGo``, so the client's predicted power in the GO packet is the
         # value *after* the spend and there is exactly one power write per cast.
+        if not await self._consume_spell_reagents(template):
+            await self._cast_failed(cast_id, spell_id, SPELL_FAILED_REAGENTS)
+            return
         if not await self._take_power(template):
             await self._cast_failed(cast_id, spell_id, SPELL_FAILED_NO_POWER)
             return
@@ -407,9 +433,75 @@ class SpellsMixin:
             con.close()
         return row is not None
 
+    _SPELL_EFFECT_MOD_OP = {
+        0: spells.SPELLMOD_EFFECT1,
+        1: spells.SPELLMOD_EFFECT2,
+        2: spells.SPELLMOD_EFFECT3,
+    }
+
+    def _spell_mod_totals(self, template) -> dict:
+        """Aggregate active talent spell modifiers that affect ``template``."""
+        totals: dict[int, list[float]] = {}
+        for aura in self._get_combat_state().get("auras", ()):
+            for component in aura.get("components", ()):
+                kind = int(component.get("type") or 0)
+                if kind not in (spells.SPELL_AURA_ADD_FLAT_MODIFIER,
+                                spells.SPELL_AURA_ADD_PCT_MODIFIER):
+                    continue
+                family = int(component.get("family") or 0)
+                if family and family != int(template.spell_family):
+                    continue
+                mask = tuple(component.get("class_mask") or (0, 0, 0))
+                if any(mask):
+                    flags = getattr(template, "spell_family_flags",
+                                    (0, 0, 0))
+                    if not any(int(mask[i]) & int(flags[i])
+                               for i in range(3)):
+                        continue
+                op = int(component.get("misc") or 0)
+                slot = totals.setdefault(op, [0.0, 0.0])
+                amount = float(component.get("amount") or 0)
+                if kind == spells.SPELL_AURA_ADD_FLAT_MODIFIER:
+                    slot[0] += amount
+                else:
+                    slot[1] += amount
+        return totals
+
+    def _spell_mod_value(self, template, op: int, value: float,
+                         effect_index: int | None = None,
+                         include_damage: bool = False) -> float:
+        totals = self._spell_mod_totals(template)
+        keys = {int(op)}
+        if effect_index is not None:
+            mapped = self._SPELL_EFFECT_MOD_OP.get(int(effect_index))
+            if mapped is not None:
+                keys.add(mapped)
+            keys.add(spells.SPELLMOD_ALL_EFFECTS)
+        if include_damage:
+            keys.add(spells.SPELLMOD_DAMAGE)
+        flat = sum(totals.get(key, (0.0, 0.0))[0] for key in keys)
+        pct = sum(totals.get(key, (0.0, 0.0))[1] for key in keys)
+        return (float(value) + flat) * (1.0 + pct / 100.0)
+
+    def _spell_effect_value(self, template, index: int, effect: dict,
+                            caster_level: int, combo_points: int = 0,
+                            damage: bool = False) -> int:
+        amount = int(template.effect_value(index, caster_level, combo_points))
+        return int(self._spell_mod_value(
+            template, spells.SPELLMOD_ALL_EFFECTS, amount,
+            effect_index=index, include_damage=damage))
+
+    def _spell_range(self, template) -> float:
+        return max(0.0, float(self._spell_mod_value(
+            template, spells.SPELLMOD_RANGE, template.get_range())))
+
     def _spell_cast_time_ms(self, template) -> int:
         """Cast time after spell haste, preserving instant casts."""
         base = int(template.get_casting_time_ms())
+        if base <= 0:
+            return 0
+        base = max(0, int(self._spell_mod_value(
+            template, spells.SPELLMOD_CASTING_TIME, base)))
         if base <= 0:
             return 0
         haste = float(self.character.get("spell_haste", 0.0) or 0.0)
@@ -591,6 +683,135 @@ class SpellsMixin:
             return
         self._get_combat_state()["last_power_use"] = time.monotonic()
 
+    def _reagent_slots(self, item_entry: int) -> list[tuple[int, dict]]:
+        """Backpack/bag slots holding ``item_entry``.
+
+        ``0..22`` are equipment and bag-container slots, so reagents can only
+        come from the backpack (``256..271``) and any bag contents stored
+        above that range.
+        """
+        inventory = (self.character or {}).get("inventory") or {}
+        result = []
+        for slot, item in inventory.items():
+            if int(slot) < 256:
+                continue
+            if int(item.get("item_entry") or 0) == int(item_entry):
+                result.append((int(slot), item))
+        return sorted(result, key=lambda pair: pair[0])
+
+    def _spell_item_requirements(self, template) -> list[tuple[int, int]]:
+        """Reagents plus literal totem items (``Spell::TakeReagents``)."""
+        requirements = [
+            (int(entry), max(1, int(count)))
+            for entry, count in getattr(template, "reagents", ())
+        ]
+        requirements += [(int(entry), 1)
+                         for entry in getattr(template, "totem_items", ())
+                         if int(entry)]
+        return requirements
+
+    def _has_spell_reagents(self, template) -> bool:
+        for item_entry, count in self._spell_item_requirements(template):
+            total = sum(max(1, int(item.get("stack_count", 1) or 1))
+                        for _slot, item in self._reagent_slots(item_entry))
+            if total < int(count):
+                return False
+        return True
+
+    async def _consume_spell_reagents(self, template) -> bool:
+        """Consume the spell's reagents, atomically checking every stack first."""
+        requirements = self._spell_item_requirements(template)
+        if not requirements:
+            return True
+        if not self._has_spell_reagents(template):
+            return False
+        for item_entry, count in requirements:
+            remaining = int(count)
+            while remaining > 0:
+                slots = self._reagent_slots(item_entry)
+                if not slots:
+                    return False
+                slot, item = slots[0]
+                current = max(1, int(item.get("stack_count", 1) or 1))
+                take = min(remaining, current)
+                await self._remove_item_from_slot(
+                    slot, 0 if take >= current else take,
+                    notify_quests=False)
+                remaining -= take
+        return True
+
+    def _has_spell_tools(self, template) -> bool:
+        """``TotemCategory`` requirement: hammer, pick, knife, ... in bags."""
+        required = [int(category)
+                    for category in getattr(template, "totem_category", ())
+                    if int(category)]
+        if not required:
+            return True
+        path = self.config.database.world_path
+        owned = set()
+        for item in ((self.character or {}).get("inventory") or {}).values():
+            entry = int(item.get("item_entry") or 0)
+            if not entry:
+                continue
+            category, _max_stack = spells.item_tool_fields(path, entry)
+            if category:
+                owned.add(category)
+        for category in required:
+            if not any(
+                    spells.totem_category_compatible(owned_category, category,
+                                                     path)
+                    for owned_category in owned):
+                return False
+        return True
+
+    async def _has_spell_focus(self, template) -> bool:
+        """``RequiresSpellFocus``: an anvil/forge/fire nearby."""
+        focus_id = int(getattr(template, "requires_spell_focus", 0) or 0)
+        if not focus_id:
+            return True
+        if not hasattr(self, "_gameobjects_near"):
+            return False
+        point = self._gameobject_scan_point()
+        if point is None:
+            return False
+        try:
+            spawns = await self._gameobjects_near(point)
+        except Exception as exc:            # map data unavailable
+            self.log.warning(f"Spell focus scan failed: {exc}")
+            return False
+        limit = gameobject.GAMEOBJECT_USE_DISTANCE ** 2
+        focus_type = gameobject.GAMEOBJECT_TYPE_SPELL_FOCUS
+        for spawn in spawns:
+            if int(spawn.get("type") or 0) != focus_type:
+                continue
+            if int(spawn.get("data0") or 0) != focus_id:
+                continue
+            dx = float(spawn.get("x", 0.0)) - float(point[1])
+            dy = float(spawn.get("y", 0.0)) - float(point[2])
+            dz = float(spawn.get("z", 0.0)) - float(point[3])
+            if dx * dx + dy * dy + dz * dz <= limit:
+                return True
+        return False
+
+    def _can_store_create_items(self, template) -> bool:
+        """Cast-time bag-space check for ``CREATE_ITEM[_2]`` effects."""
+        path = self.config.database.world_path
+        for effect in template.effects:
+            if int(effect.get("effect") or 0) not in (
+                    spells.SPELL_EFFECT_CREATE_ITEM,
+                    spells.SPELL_EFFECT_CREATE_ITEM_2):
+                continue
+            item_entry = int(effect.get("item_type") or 0)
+            if not item_entry:
+                continue
+            _category, max_stack = spells.item_tool_fields(path, item_entry)
+            count = min(max(1, int(effect.get("base_points") or 0) + 1),
+                        max_stack)
+            if not character_db.can_add_item_to_inventory(
+                    path, int(self.player_guid), item_entry, count):
+                return False
+        return True
+
     def _spell_power_cost(self, template) -> int:
         """Cost in the same units ``UNIT_FIELD_POWER1`` is stored in.
 
@@ -637,6 +858,8 @@ class SpellsMixin:
             else:
                 basis = 0
             cost += int(basis * percentage / 100.0)
+        cost = int(self._spell_mod_value(
+            template, spells.SPELLMOD_COST, cost))
         return max(0, cost)
 
     async def _take_power(self, template) -> bool:
@@ -692,10 +915,16 @@ class SpellsMixin:
         cooldown_ms = max(int(template.recovery_time),
                           int(template.category_recovery))
         if cooldown_ms > 0:
-            combat["cooldowns"][template.id] = now + cooldown_ms / 1000.0
+            cooldown_ms = max(0, int(self._spell_mod_value(
+                template, spells.SPELLMOD_COOLDOWN, cooldown_ms)))
+            if cooldown_ms > 0:
+                combat["cooldowns"][template.id] = now + cooldown_ms / 1000.0
         gcd_ms = int(template.start_recovery_time)
         if gcd_ms > 0:
-            combat["gcd_until"] = now + gcd_ms / 1000.0
+            gcd_ms = max(0, int(self._spell_mod_value(
+                template, spells.SPELLMOD_GLOBAL_COOLDOWN, gcd_ms)))
+            if gcd_ms > 0:
+                combat["gcd_until"] = now + gcd_ms / 1000.0
 
     def _spell_target_kind(self, target_guid: int) -> str:
         if self._is_player_guid(target_guid):
@@ -705,11 +934,30 @@ class SpellsMixin:
             return "peer"
         return "creature"
 
+    def _target_max_health(self, target_guid: int) -> int:
+        """Maximum health of a player, peer or creature target."""
+        kind = self._spell_target_kind(target_guid)
+        if kind == "player":
+            return int(self._max_health())
+        if kind == "peer":
+            peer = (self._peer_session_for_guid(target_guid)
+                    if hasattr(self, "_peer_session_for_guid") else None)
+            return int(peer._max_health()) if peer is not None else 0
+        low = creature.creature_low_guid(int(target_guid or 0))
+        spawn = self._get_creature_spawn(low)
+        if spawn is None:
+            return 0
+        return int(self._creature_max_health(spawn))
+
     def _spell_target_level(self, target_guid: int) -> int:
         if self._is_player_guid(target_guid):
             return max(1, int(self.character.get("level", 1)))
         if hasattr(self, "_is_peer_player_guid") \
                 and self._is_peer_player_guid(target_guid):
+            peer = (self._peer_session_for_guid(target_guid)
+                    if hasattr(self, "_peer_session_for_guid") else None)
+            if peer is not None and peer.character:
+                return max(1, int(peer.character.get("level", 1)))
             return max(1, int(self.character.get("level", 1)))
         low = creature.creature_low_guid(int(target_guid or 0))
         spawn = self._get_creature_spawn(low)
@@ -724,7 +972,11 @@ class SpellsMixin:
                 spells.SPELL_EFFECT_INSTAKILL,
                 spells.SPELL_EFFECT_INTERRUPT_CAST,
                 spells.SPELL_EFFECT_DISPEL,
-                spells.SPELL_EFFECT_STEAL_BENEFICIAL):
+                spells.SPELL_EFFECT_STEAL_BENEFICIAL,
+                spells.SPELL_EFFECT_POWER_BURN,
+                spells.SPELL_EFFECT_POWER_DRAIN,
+                spells.SPELL_EFFECT_PULL_TOWARDS,
+                spells.SPELL_EFFECT_CHARGE):
             return True
         aura = int(effect.get("apply_aura") or 0)
         if aura in (
@@ -756,9 +1008,6 @@ class SpellsMixin:
                   "miss_type": spells.SPELL_MISS_NONE}
         if not target_guid or self._is_player_guid(target_guid):
             return result
-        if hasattr(self, "_is_peer_player_guid") \
-                and self._is_peer_player_guid(target_guid):
-            return result
         if template.attributes_ex3 & spells.SPELL_ATTR_EX3_CANT_MISS:
             return result
         if "spell_hit_chance" not in self.character:
@@ -768,7 +1017,8 @@ class SpellsMixin:
                 and hasattr(self, "_player_melee_table"):
             target_level = self._spell_target_level(target_guid)
             outcome = self._roll_melee(
-                self._player_melee_table(target_level))
+                self._player_melee_table(
+                    target_level, white_swing=False))
             if outcome == "miss":
                 result["hit"] = False
                 result["miss_type"] = spells.SPELL_MISS_MISS
@@ -793,50 +1043,119 @@ class SpellsMixin:
             result["hit"] = False
             result["miss_type"] = spells.SPELL_MISS_MISS
             return result
+        resist_chance = self._spell_full_resist_chance(
+            target_guid, template)
+        if resist_chance > 0.0 and random.uniform(
+                0.0, 100.0) < resist_chance:
+            result["hit"] = False
+            result["miss_type"] = spells.SPELL_MISS_RESIST
+            return result
         crit_chance = max(0.0, float(
             self.character.get("spell_crit_chance", 0.0) or 0.0))
+        crit_chance = max(0.0, float(self._spell_mod_value(
+            template, spells.SPELLMOD_CRITICAL_CHANCE, crit_chance)))
+        if crit_chance and self._spell_target_kind(target_guid) == "peer":
+            peer = (self._peer_session_for_guid(target_guid)
+                    if hasattr(self, "_peer_session_for_guid") else None)
+            if peer is not None and peer.character:
+                crit_chance = max(0.0, crit_chance - float(
+                    peer.character.get("resilience_pct", 0.0) or 0.0))
         if crit_chance and random.uniform(0.0, 100.0) < crit_chance:
             result["crit"] = True
         return result
 
-    def _spell_resist_amount(self, target_guid: int, school: int,
-                             damage: int) -> int:
-        """Partial resistance using the 3.3.5 resistance-to-level ratio."""
-        if damage <= 0 or not school:
-            return 0
+    def _magic_resistance_percent(self, target_guid: int, school: int,
+                                  caster_level: int = 1,
+                                  binary: bool = False,
+                                  penetration: int = 0) -> float:
+        """``Unit::CalculateEffectiveMagicResistancePercent`` in percent."""
+        mask = spells.school_mask(school)
+        if not mask or int(mask) & 1:
+            return 0.0
         kind = self._spell_target_kind(target_guid)
-        name = ""
-        for bit, school_name in spells.RESISTANCE_AURA_SCHOOLS:
-            if school & bit:
-                name = school_name
-                break
-        if not name:
-            return 0
         if kind == "creature":
             spawn = self._get_creature_spawn(
                 creature.creature_low_guid(target_guid))
-            if spawn is not None and ("resistance_" + name) in spawn.keys():
-                resistance = int(spawn["resistance_" + name] or 0)
-                level = max(1, int(spawn["min_level"] or 1))
+            if spawn is None:
+                return 0.0
+            target_level = max(1, int(spawn["min_level"] or 1))
+            source = spawn
+        else:
+            target_level = max(1, int(self.character.get("level", 1)))
+            source = self.character
+
+        resistance = 0
+        found = False
+        for bit, name in spells.RESISTANCE_AURA_SCHOOLS:
+            if bit == 2 or not (int(mask) & bit):
+                continue                # holy is ignored by 3.3.5
+            if kind == "creature":
+                key = "resistance_" + name
+                amount = int(source[key] or 0) \
+                    if key in source.keys() else 0
             else:
-                return 0
-            penetration = int(self.character.get(
-                "spell_penetration", 0) or 0)
-            resistance = max(0, resistance - penetration)
-            if not resistance:
-                return 0
-            chance = min(0.75, resistance / (5.0 * level))
-            return max(0, int(damage * random.uniform(0.0, chance)))
-        if kind != "player":
+                amount = int(source.get("res_" + name, 0) or 0)
+            result = amount - int(penetration or 0)
+            if result < 0:
+                result = min(amount, 0)
+            if not found or result < resistance:
+                resistance = result
+                found = True
+        if not found:
+            return 0.0
+        if resistance >= 0:
+            skill = max(float(caster_level) * 5.0, 100.0)
+            percent = resistance / skill * 100.0
+            # NPC victims receive the level-difference bonus on non-binary
+            # magic hits (``CalculateEffectiveMagicResistancePercent``).
+            if not binary and kind == "creature":
+                percent += 0.4 * max(
+                    max(1, target_level) * 5.0 - skill, 0.0)
+            return min(percent, 75.0)
+        skill = max(float(target_level) * 5.0, 100.0)
+        return resistance / skill * 100.0
+
+    def _spell_resist_amount(self, target_guid: int, school: int,
+                             damage: int, caster_level: int = 1,
+                             penetration: int = 0, template=None) -> int:
+        """Roll partial magic resistance using the 3.3.5 distribution."""
+        if damage <= 0 or not school:
             return 0
-        resistance = max(0, int(self.character.get("res_" + name, 0) or 0))
-        penetration = int(self.character.get("spell_penetration", 0) or 0)
-        resistance = max(0, resistance - penetration)
-        if not resistance:
+        if template is not None and template.is_binary():
+            return 0                    # full resist was rolled in the hit table
+        if template is not None and (
+                int(getattr(template, "attributes_ex5", 0))
+                & spells.SPELL_ATTR_EX5_NO_PARTIAL_RESISTS):
             return 0
-        level = max(1, int(self.character.get("level", 1)))
-        chance = min(0.75, resistance / (5.0 * level))
-        return max(0, int(damage * random.uniform(0.0, chance)))
+        percent = self._magic_resistance_percent(
+            target_guid, school, caster_level, binary=False,
+            penetration=penetration)
+        if percent <= 0.0:
+            return 0
+        return max(0, int(damage * CR.partial_resist_fraction(percent)))
+
+    def _spell_full_resist_chance(self, target_guid: int, template) -> float:
+        """Chance to fully resist a spell, as a percentage."""
+        kind = self._spell_target_kind(target_guid)
+        target_session = self
+        if kind == "peer" and hasattr(self, "_peer_session_for_guid"):
+            peer = self._peer_session_for_guid(target_guid)
+            if peer is not None:
+                target_session = peer
+        binary = template.is_binary()
+        caster_level = max(1, int(self.character.get("level", 1)))
+        penetration = int(self.character.get(
+            "spell_penetration", 0) or 0)
+        percent = target_session._magic_resistance_percent(
+            target_guid, int(template.school), caster_level,
+            binary=binary, penetration=penetration)
+        if percent <= 0.0:
+            return 0.0
+        if binary:
+            return min(100.0, percent)
+        # Player/pet spells add the full-resist column from the distribution;
+        # NPC spells are only partially cut off.
+        return min(100.0, CR.full_resist_percent(percent))
 
     def _spell_reflects(self, target_guid: int) -> bool:
         kind = self._spell_target_kind(target_guid)
@@ -1068,9 +1387,25 @@ class SpellsMixin:
             await self._deal_damage_to_target(
                 target_guid, amount, school, template.id, caster_guid)
             return False
-        if int(school) & 1 and hasattr(self, "_armor_reduced_damage"):
-            if kind == "player":
-                armor = int(self.character.get("armor", 0) or 0)
+        peer = None
+        target_session = self
+        if kind == "peer" and hasattr(self, "_peer_session_for_guid"):
+            peer = self._peer_session_for_guid(target_guid)
+            if peer is not None:
+                target_session = peer
+        target_kind = "player" if kind in ("player", "peer") else "creature"
+        mask = spells.school_mask(school)
+        if critical and hasattr(target_session, "character"):
+            resilience = float(target_session.character.get(
+                "resilience_pct", 0.0) or 0.0)
+            if resilience:
+                reduction = min(0.33, resilience * 0.022)
+                amount = max(0, int(amount * (1.0 - reduction)))
+        if (int(mask) & 1 and hasattr(self, "_armor_reduced_damage")
+                and not periodic and not template.is_bleed()):
+            if kind in ("player", "peer"):
+                armor = int(getattr(target_session, "character", {}).get(
+                    "armor", 0) or 0)
             else:
                 spawn = self._get_creature_spawn(
                     creature.creature_low_guid(target_guid))
@@ -1082,25 +1417,54 @@ class SpellsMixin:
                     armor += int(mods.get("armor", 0) or 0)
                     armor = int(armor * (1.0 + float(
                         mods.get("armor_pct", 0.0) or 0.0) / 100.0))
+            penetration = max(0.0, min(100.0, float(
+                self.character.get("armor_penetration_pct", 0.0) or 0.0)))
+            if penetration:
+                armor = int(armor * (1.0 - penetration / 100.0))
             amount = self._armor_reduced_damage(
                 amount, armor, self._spell_target_level(target_guid))
         absorbed = 0
         depleted = []
-        if hasattr(self, "_absorb_damage"):
-            absorbed, depleted = self._absorb_damage(
-                "player" if kind == "player" else "creature",
-                target_guid, school, amount)
-            for aura in depleted:
-                if hasattr(self, "_send_aura_update"):
-                    await self._send_aura_update(
-                        "player" if kind == "player" else "creature",
-                        target_guid, aura, remove=True)
-        resisted = self._spell_resist_amount(target_guid, school, amount)
-        remaining = max(0, amount - absorbed - resisted)
-        if hasattr(self, "_apply_damage_modifiers"):
-            remaining = self._apply_damage_modifiers(
-                "player" if kind == "player" else "creature",
-                target_guid, school, remaining)
+        resisted = 0
+        remaining = amount
+        caster_level = 1
+        penetration = 0
+        if int(caster_guid or 0) == int(self.player_guid or 0):
+            caster_level = max(1, int(self.character.get("level", 1)))
+            penetration = int(self.character.get(
+                "spell_penetration", 0) or 0)
+        else:
+            peer_caster = (self._peer_session_for_guid(caster_guid)
+                           if hasattr(self, "_peer_session_for_guid")
+                           else None)
+            if peer_caster is not None and peer_caster.character:
+                caster_level = max(1, int(
+                    peer_caster.character.get("level", 1)))
+                penetration = int(peer_caster.character.get(
+                    "spell_penetration", 0) or 0)
+            elif caster_guid:
+                spawn = self._get_creature_spawn(
+                    creature.creature_low_guid(caster_guid))
+                if spawn is not None:
+                    caster_level = max(1, int(spawn["min_level"] or 1))
+        # Peer players own their aura list; drain/resist/modify on that
+        # session instead of falling back to this session's creature store.
+        if kind != "peer" or peer is not None:
+            if hasattr(target_session, "_absorb_damage"):
+                absorbed, depleted = target_session._absorb_damage(
+                    target_kind, target_guid, mask, amount)
+                for aura in depleted:
+                    if hasattr(target_session, "_send_aura_update"):
+                        await target_session._send_aura_update(
+                            target_kind, target_guid, aura, remove=True)
+            if hasattr(target_session, "_spell_resist_amount"):
+                resisted = target_session._spell_resist_amount(
+                    target_guid, school, amount, caster_level,
+                    penetration, template)
+            remaining = max(0, amount - absorbed - resisted)
+            if hasattr(target_session, "_apply_damage_modifiers"):
+                remaining = target_session._apply_damage_modifiers(
+                    target_kind, target_guid, mask, remaining)
         died = False
         if kind == "player":
             if remaining > 0:
@@ -1109,12 +1473,10 @@ class SpellsMixin:
                 self._victim_health(target_guid)
                 if hasattr(self, "_victim_health") else 0))
         elif kind == "peer":
-            peer = (self._peer_session_for_guid(target_guid)
-                    if hasattr(self, "_peer_session_for_guid") else None)
             if peer is not None and remaining > 0:
                 await peer._damage_player(
                     remaining, f"{self.character.get('name', 'player')}'s "
-                    f"{template.name}")
+                    f"{template.name}", attacker_guid=self.player_guid)
             overkill = 0
         else:
             overkill = max(0, remaining - (
@@ -1125,7 +1487,7 @@ class SpellsMixin:
                     target_guid, remaining, caster_guid,
                     threat_kind="spell")
         await self._send_spell_damage_log(
-            target_guid, caster_guid, template.id, remaining, school or 1,
+            target_guid, caster_guid, template.id, remaining, mask or 1,
             periodic=1 if periodic else 0,
             critical=1 if critical else 0,
             overkill=overkill, absorbed=absorbed, resisted=resisted)
@@ -1251,6 +1613,41 @@ class SpellsMixin:
             result.append(aura)
         return result
 
+    async def _remove_aura_entries(self, kind: str, target_guid: int,
+                                   removed: list) -> None:
+        """Delete auras from a target and refresh its state/packets."""
+        entries = self._aura_store(kind, target_guid)
+        for aura in removed:
+            if aura in entries:
+                entries.remove(aura)
+                if hasattr(self, "_remove_dots_for_aura"):
+                    self._remove_dots_for_aura(
+                        kind, target_guid, int(aura["spell_id"]))
+                if hasattr(self, "_send_aura_update"):
+                    await self._send_aura_update(
+                        kind, target_guid, aura, remove=True)
+        if kind == "player":
+            if hasattr(self, "_refresh_player_auras"):
+                await self._refresh_player_auras()
+        else:
+            low = creature.creature_low_guid(target_guid)
+            if hasattr(self, "_sync_creature_flags"):
+                await self._sync_creature_flags(low)
+            if removed and hasattr(self, "_fade_taunt_auras"):
+                self._fade_taunt_auras(low, removed)
+
+    async def _send_dispel_log(self, target_guid: int, removed: list) -> None:
+        payload = bytearray()
+        payload += spells.pack_guid(int(target_guid))
+        payload += spells.pack_guid(int(self.player_guid))
+        payload += struct.pack("<I", int(getattr(self, "_last_cast_spell_id", 0) or 0))
+        payload += struct.pack("<B", 0)
+        payload += struct.pack("<I", len(removed))
+        for aura in removed:
+            payload += struct.pack("<I", int(aura["spell_id"]))
+            payload += struct.pack("<B", 0)
+        await self.send_packet(Opcodes.SMSG_SPELLDISPELLOG, bytes(payload))
+
     async def _dispel_target(self, target_guid: int, dispel_type: int,
                              count: int = 1, offensive: bool = False) -> None:
         """Remove up to ``count`` matching auras and send the dispel log."""
@@ -1272,33 +1669,36 @@ class SpellsMixin:
             await self._send_dispel_failed(target_guid, dispel_type)
             return
         removed = candidates[:max(1, int(count))]
+        await self._remove_aura_entries(kind, target_guid, removed)
+        await self._send_dispel_log(target_guid, removed)
+
+    async def _dispel_mechanic(self, target_guid: int,
+                               mechanic: int) -> None:
+        """``SPELL_EFFECT_DISPEL_MECHANIC``: strip auras of one mechanic."""
+        if mechanic <= 0:
+            return
+        kind = self._spell_target_kind(target_guid)
+        if kind == "peer":
+            peer = self._peer_session_for_guid(target_guid)
+            if peer is not None and hasattr(peer, "_dispel_mechanic"):
+                return await peer._dispel_mechanic(
+                    int(peer.player_guid), mechanic)
+            return
         entries = self._aura_store(kind, target_guid)
-        for aura in removed:
-            if aura in entries:
-                entries.remove(aura)
-                if hasattr(self, "_remove_dots_for_aura"):
-                    self._remove_dots_for_aura(
-                        kind, target_guid, int(aura["spell_id"]))
-                if hasattr(self, "_send_aura_update"):
-                    await self._send_aura_update(
-                        kind, target_guid, aura, remove=True)
-        if kind == "player":
-            if hasattr(self, "_refresh_player_auras"):
-                await self._refresh_player_auras()
-        else:
-            low = creature.creature_low_guid(target_guid)
-            if hasattr(self, "_sync_creature_flags"):
-                await self._sync_creature_flags(low)
-        payload = bytearray()
-        payload += spells.pack_guid(int(target_guid))
-        payload += spells.pack_guid(int(self.player_guid))
-        payload += struct.pack("<I", int(getattr(self, "_last_cast_spell_id", 0) or 0))
-        payload += struct.pack("<B", 0)
-        payload += struct.pack("<I", len(removed))
-        for aura in removed:
-            payload += struct.pack("<I", int(aura["spell_id"]))
-            payload += struct.pack("<B", 0)
-        await self.send_packet(Opcodes.SMSG_SPELLDISPELLOG, bytes(payload))
+        path = self.config.database.world_path
+        removed = []
+        for aura in entries:
+            if int(aura.get("mechanic") or 0) == mechanic:
+                removed.append(aura)
+                continue
+            template = spells.get_spell_template(
+                path, int(aura.get("spell_id") or 0))
+            if template is not None and int(template.mechanic) == mechanic:
+                removed.append(aura)
+        if not removed:
+            return
+        await self._remove_aura_entries(kind, target_guid, removed)
+        await self._send_dispel_log(target_guid, removed)
 
     async def _send_dispel_failed(self, target_guid: int,
                                   dispel_type: int) -> None:
@@ -1349,6 +1749,43 @@ class SpellsMixin:
         payload += struct.pack("<B", 1)
         await self.send_packet(Opcodes.SMSG_SPELLSTEALLOG, bytes(payload))
 
+    async def _spell_teleport(self, template) -> None:
+        """Apply a ``spell_target_position`` teleport to the caster."""
+        destination = spells.get_spell_target_position(
+            self.config.database.world_path, int(template.id))
+        if destination is None:
+            self.log.debug(
+                f"Teleport spell {template.id} has no spell_target_position")
+            return
+        map_id = int(destination["map"])
+        x, y, z = (float(destination["x"]), float(destination["y"]),
+                   float(destination["z"]))
+        o = float(destination["o"])
+        old_map = int(self.character.get("map", 0) or 0)
+        zone = (int(self.character.get("zone", 0) or 0)
+                if map_id == old_map else 0)
+        self.character["map"] = map_id
+        self.character["zone"] = zone
+        if map_id == old_map and hasattr(self, "_teleport_nearby"):
+            await self._teleport_nearby(x, y, z, o)
+            return
+        self.character["x"], self.character["y"] = x, y
+        self.character["z"], self.character["o"] = z, o
+        await run_db_write(
+            character_db.update_character_position,
+            self.config.database.world_path, int(self.player_guid),
+            x, y, z, o, map_id=map_id, zone=zone)
+        self._repop_pending = True
+        self.movement_info = None
+        await self.send_packet(
+            Opcodes.SMSG_NEW_WORLD,
+            login_packets.build_login_verify_world(self.character))
+
+    async def _spell_send_event(self, event_id: int, template) -> None:
+        """Dispatch hook for ``SPELL_EFFECT_SEND_EVENT`` (scripts come later)."""
+        self.log.info(
+            f"Spell {template.id} ({template.name}) sends event {event_id}")
+
     async def _apply_spell_effects(self, cast, template, target_guid: int) -> None:
         """Roll and apply every effect of a completed cast."""
         self._last_cast_spell_id = int(template.id)
@@ -1362,6 +1799,7 @@ class SpellsMixin:
         if target_guid and int(target_guid) == self._combo_target():
             combo_points = self._combo_points()
         ground_started = False
+        crafted = False
         aura_patterns: set = set()
         rolls: dict = {}
         weapon_proc_slot = None
@@ -1370,12 +1808,67 @@ class SpellsMixin:
             etype = int(effect["effect"])
             if not etype:
                 continue
+            if etype == spells.SPELL_EFFECT_LEAP:
+                if cast is not None and getattr(cast, "has_dest", False):
+                    await self._teleport_nearby(
+                        float(cast.x), float(cast.y), float(cast.z),
+                        float(self.character.get("o", 0.0) or 0.0))
+                continue
+            if etype in (spells.SPELL_EFFECT_TELEPORT_UNITS,
+                         spells.SPELL_EFFECT_TELEPORT_UNITS_FACE_CASTER,
+                         spells.SPELL_EFFECT_TELEPORT_UNITS_SET_FACING):
+                await self._spell_teleport(template)
+                continue
+            if etype in (spells.SPELL_EFFECT_APPLY_AREA_AURA_PARTY,
+                         spells.SPELL_EFFECT_APPLY_AREA_AURA_RAID,
+                         spells.SPELL_EFFECT_APPLY_AREA_AURA_OWNER):
+                await self._apply_group_area_aura(
+                    cast, template, index, effect, caster_level,
+                    combo_points, etype)
+                continue
+            if etype in (spells.SPELL_EFFECT_APPLY_AREA_AURA_PET,
+                         spells.SPELL_EFFECT_APPLY_AREA_AURA_FRIEND,
+                         spells.SPELL_EFFECT_APPLY_AREA_AURA_ENEMY):
+                await self._apply_nearby_area_aura(
+                    cast, template, index, effect, caster_level,
+                    combo_points, etype)
+                continue
+            if etype == spells.SPELL_EFFECT_JUMP_DEST:
+                if cast is not None and getattr(cast, "has_dest", False):
+                    await self._teleport_nearby(
+                        float(cast.x), float(cast.y), float(cast.z),
+                        float(self.character.get("o", 0.0) or 0.0))
+                continue
+            if etype == spells.SPELL_EFFECT_CHARGE:
+                if target_guid:
+                    await self._charge_target(target_guid)
+                continue
+            if etype == spells.SPELL_EFFECT_JUMP:
+                if target_guid:
+                    await self._jump_to_target(target_guid)
+                elif cast is not None and getattr(cast, "has_dest", False):
+                    await self._teleport_nearby(
+                        float(cast.x), float(cast.y), float(cast.z),
+                        float(self.character.get("o", 0.0) or 0.0))
+                continue
+            if etype == spells.SPELL_EFFECT_SPAWN:
+                # ``SPELL_EFFECT_SPAWN`` is client-side only (TrinityCore
+                # handles it with ``EffectUnused``); nothing to do server-side.
+                continue
             if etype == spells.SPELL_EFFECT_OPEN_LOCK:
                 if target_guid and gameobject.is_gameobject_guid(target_guid):
                     await self._open_lock(target_guid, int(template.id))
                 continue
             if target_guid and gameobject.is_gameobject_guid(target_guid):
-                continue                    # no other effect acts on objects yet
+                if etype == spells.SPELL_EFFECT_ACTIVATE_OBJECT:
+                    await self._spell_activate_gameobject(
+                        target_guid, int(effect.get("misc_value") or 0))
+                elif etype == spells.SPELL_EFFECT_GAMEOBJECT_DAMAGE:
+                    amount = self._spell_effect_value(
+                        template, index, effect, caster_level, combo_points)
+                    await self._spell_damage_gameobject(
+                        target_guid, amount, template)
+                continue
             # Persistent ground auras (Blizzard, Consecration, Death and Decay,
             # ...) are created once per cast; their companion
             # PERIODIC_TRIGGER_SPELL effect supplies the tick damage.
@@ -1413,10 +1906,12 @@ class SpellsMixin:
             if etype == spells.SPELL_EFFECT_SCHOOL_DAMAGE:
                 if not target_guid:
                     continue
-                amount = template.effect_value(index, caster_level, combo_points)
+                amount = self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points,
+                    damage=True)
                 amount += self._spell_power_bonus(effect)
                 amount = self._apply_damage_done(
-                    int(template.school), max(0, amount))
+                    spells.school_mask(template.school), max(0, amount))
                 if critical:
                     amount = int(amount * 2.0)
                 if amount <= 0:
@@ -1469,8 +1964,8 @@ class SpellsMixin:
                 if etype == spells.SPELL_EFFECT_HEAL_MAX_HEALTH:
                     amount = self._max_health()
                 else:
-                    amount = template.effect_value(
-                        index, caster_level, combo_points)
+                    amount = self._spell_effect_value(
+                        template, index, effect, caster_level, combo_points)
                     amount += self._spell_power_bonus(effect, healing=True)
                 amount = int(amount * (
                     1.0 + float(self.character.get("healing_pct", 0.0) or 0.0)
@@ -1498,7 +1993,9 @@ class SpellsMixin:
             elif etype == spells.SPELL_EFFECT_HEALTH_LEECH:
                 if not target_guid:
                     continue
-                amount = template.effect_value(index, caster_level, combo_points)
+                amount = self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points,
+                    damage=True)
                 amount += self._spell_power_bonus(effect)
                 if critical:
                     amount = int(amount * 2.0)
@@ -1511,6 +2008,62 @@ class SpellsMixin:
                 await self._send_spell_heal_log(
                     player_guid, player_guid, template.id, healed, 0
                 )
+            elif etype == spells.SPELL_EFFECT_POWER_DRAIN:
+                if target_guid:
+                    await self._drain_target_power(
+                        target_guid, template, index, effect, caster_level,
+                        combo_points)
+            elif etype == spells.SPELL_EFFECT_ENERGIZE_PCT:
+                target = int(target_guid or self.player_guid)
+                power_type = int(effect.get("misc_value") or 0)
+                maximum = 0
+                kind = self._spell_target_kind(target)
+                if kind == "player" and int(self._power_type()) == power_type:
+                    maximum = int(self._max_power())
+                elif kind == "peer":
+                    peer = self._peer_session_for_guid(target)
+                    if peer is not None and \
+                            int(peer._power_type()) == power_type:
+                        maximum = int(peer._max_power())
+                elif kind == "creature":
+                    low = creature.creature_low_guid(target)
+                    _ai, _current, maximum, creature_type = \
+                        self._creature_power_state(low)
+                    if creature_type != power_type:
+                        maximum = 0
+                if maximum <= 0:
+                    continue
+                percent = max(0, self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points))
+                await self._give_target_power(
+                    target, power_type, int(maximum * percent / 100.0),
+                    template)
+            elif etype == spells.SPELL_EFFECT_HEAL_PCT:
+                target = int(target_guid or self.player_guid)
+                maximum = self._target_max_health(target)
+                if maximum <= 0:
+                    continue
+                percent = max(0, self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points))
+                amount = int(maximum * percent / 100.0)
+                amount += int(self.character.get("healing", 0) or 0)
+                amount = int(amount * (
+                    1.0 + float(self.character.get("healing_pct", 0.0) or 0.0)
+                    / 100.0))
+                await self._heal_unit(target, amount, template)
+            elif etype == spells.SPELL_EFFECT_POWER_BURN:
+                if not target_guid:
+                    continue
+                burned = await self._burn_target_power(
+                    target_guid, template, index, effect, caster_level,
+                    combo_points)
+                if burned <= 0:
+                    continue
+                if critical:
+                    burned = int(burned * 2.0)
+                await self._deal_spell_damage(
+                    target_guid, burned, template.school or 1, template,
+                    player_guid, critical=critical)
             elif etype == spells.SPELL_EFFECT_INSTAKILL:
                 if target_guid:
                     await self._deal_spell_damage(
@@ -1518,8 +2071,10 @@ class SpellsMixin:
                         player_guid)
             elif etype == spells.SPELL_EFFECT_THREAT:
                 if target_guid and not self._is_player_guid(target_guid):
-                    amount = template.effect_value(
-                        index, caster_level, combo_points)
+                    amount = self._spell_effect_value(
+                        template, index, effect, caster_level, combo_points)
+                    amount = int(self._spell_mod_value(
+                        template, spells.SPELLMOD_THREAT, amount))
                     manager = (self._creature_combat_manager()
                                if hasattr(self, "_creature_combat_manager")
                                else None)
@@ -1529,8 +2084,8 @@ class SpellsMixin:
                             player_guid, amount)
             elif etype == spells.SPELL_EFFECT_MODIFY_THREAT_PERCENT:
                 if target_guid and not self._is_player_guid(target_guid):
-                    percent = template.effect_value(
-                        index, caster_level, combo_points)
+                    percent = self._spell_effect_value(
+                        template, index, effect, caster_level, combo_points)
                     manager = (self._creature_combat_manager()
                                if hasattr(self, "_creature_combat_manager")
                                else None)
@@ -1538,6 +2093,8 @@ class SpellsMixin:
                         manager.modify_threat_percent(
                             creature.creature_low_guid(target_guid),
                             player_guid, percent)
+            elif etype == spells.SPELL_EFFECT_SANCTUARY:
+                await self._spell_sanctuary()
             elif etype == spells.SPELL_EFFECT_ATTACK_ME:
                 if target_guid and not self._is_player_guid(target_guid):
                     manager = (self._creature_combat_manager()
@@ -1572,10 +2129,14 @@ class SpellsMixin:
                         target_guid, int(template.effect_value(
                             index, caster_level) or 20),
                         template.school or 1)
+            elif etype == spells.SPELL_EFFECT_PULL_TOWARDS:
+                if target_guid:
+                    await self._pull_target_to_caster(target_guid)
             elif etype == spells.SPELL_EFFECT_INTERRUPT_CAST:
                 if target_guid:
                     await self._interrupt_target_cast(
-                        target_guid, int(template.school) or 1)
+                        target_guid,
+                        spells.school_mask(template.school) or 1)
             elif etype == spells.SPELL_EFFECT_DISPEL:
                 if target_guid:
                     count = int(effect.get("base_points") or 0) + 1
@@ -1586,6 +2147,10 @@ class SpellsMixin:
                     await self._dispel_target(
                         target_guid, int(effect.get("misc_value") or 0),
                         max(1, count), offensive=offensive)
+            elif etype == spells.SPELL_EFFECT_DISPEL_MECHANIC:
+                if target_guid:
+                    await self._dispel_mechanic(
+                        target_guid, int(effect.get("misc_value") or 0))
             elif etype == spells.SPELL_EFFECT_STEAL_BENEFICIAL:
                 if target_guid:
                     await self._steal_beneficial(target_guid)
@@ -1593,7 +2158,8 @@ class SpellsMixin:
                            spells.SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY):
                 await self._apply_weapon_enchant(cast, template, effect)
             elif etype == spells.SPELL_EFFECT_ENERGIZE:
-                amount = template.effect_value(index, caster_level, combo_points)
+                amount = self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points)
                 if amount <= 0:
                     continue
                 power_type = int(effect.get("misc_value") or 0)
@@ -1605,10 +2171,200 @@ class SpellsMixin:
                             min(self._max_power(), current + amount))
                 await self._send_spell_energize_log(
                     victim, player_guid, template.id, power_type, amount)
-            elif etype == spells.SPELL_EFFECT_TRIGGER_SPELL:
+            elif etype in (spells.SPELL_EFFECT_CREATE_ITEM,
+                           spells.SPELL_EFFECT_CREATE_ITEM_2):
+                item_entry = int(effect.get("item_type") or 0)
+                if not item_entry:
+                    continue
+                _category, max_stack = spells.item_tool_fields(
+                    self.config.database.world_path, item_entry)
+                count = min(max(1, int(effect.get("base_points") or 0) + 1),
+                            max_stack)
+                changes = await run_db_write(
+                    character_db.add_item_to_inventory,
+                    self.config.database.world_path, int(self.player_guid),
+                    item_entry, count)
+                if changes:
+                    crafted = True
+                    if hasattr(self, "_deliver_item_changes"):
+                        await self._deliver_item_changes(item_entry, changes)
+                elif hasattr(self, "_send_inventory_failure"):
+                    await self._send_inventory_failure(
+                        int(getattr(self, "INVENTORY_FULL", 50)))
+            elif etype == spells.SPELL_EFFECT_TRADE_SKILL:
+                continue                    # recipe marker; item effect follows
+            elif etype == spells.SPELL_EFFECT_SKILL:
+                if hasattr(self, "_apply_trainer_skill"):
+                    await self._apply_trainer_skill(template)
+            elif etype == spells.SPELL_EFFECT_APPLY_GLYPH:
+                glyph_id = int(effect.get("misc_value") or 0)
+                glyph = spells.get_glyph_properties(
+                    self.config.database.world_path, glyph_id)
+                if glyph and glyph["spell_id"]:
+                    await self._cast_triggered(
+                        int(glyph["spell_id"]), int(self.player_guid))
+                    self.character.setdefault("glyphs", {})[
+                        int(glyph_id)] = int(glyph["spell_id"])
+            elif etype in (spells.SPELL_EFFECT_FORCE_CAST,
+                           spells.SPELL_EFFECT_FORCE_CAST_WITH_VALUE,
+                           spells.SPELL_EFFECT_FORCE_CAST_2):
+                triggered = int(effect.get("trigger_spell") or 0)
+                if triggered:
+                    target = int(target_guid or self.player_guid)
+                    peer = (self._peer_session_for_guid(target)
+                            if hasattr(self, "_peer_session_for_guid")
+                            else None)
+                    if peer is not None and peer is not self:
+                        await peer._cast_triggered(triggered, target)
+                    else:
+                        await self._cast_triggered(triggered, target)
+            elif etype == spells.SPELL_EFFECT_LEARN_SPELL:
+                learned = int(effect.get("trigger_spell") or 0)
+                if learned and hasattr(self, "_learn_spell"):
+                    await self._learn_spell(learned)
+            elif etype == spells.SPELL_EFFECT_LEARN_PET_SPELL:
+                learned = int(effect.get("trigger_spell") or 0)
+                if learned:
+                    await self._learn_pet_spell(learned, target_guid)
+            elif etype == spells.SPELL_EFFECT_SKILL_STEP:
+                if hasattr(self, "_apply_trainer_skill"):
+                    await self._apply_trainer_skill(template)
+            elif etype == spells.SPELL_EFFECT_PROFICIENCY:
+                if hasattr(self, "_apply_trainer_proficiency"):
+                    await self._apply_trainer_proficiency(template)
+            elif etype == spells.SPELL_EFFECT_QUEST_COMPLETE:
+                quest_id = int(effect.get("misc_value") or 0)
+                if quest_id and hasattr(self, "_spell_complete_quest"):
+                    await self._spell_complete_quest(quest_id)
+            elif etype == spells.SPELL_EFFECT_REPUTATION:
+                faction = int(effect.get("misc_value") or 0)
+                amount = self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points)
+                if faction and amount:
+                    target = int(target_guid or self.player_guid)
+                    kind = self._spell_target_kind(target)
+                    if kind == "peer":
+                        peer = self._peer_session_for_guid(target)
+                        if peer is not None and hasattr(
+                                peer, "_modify_reputation"):
+                            peer._modify_reputation(faction, amount)
+                    elif kind == "player":
+                        self._modify_reputation(faction, amount)
+            elif etype == spells.SPELL_EFFECT_ADD_HONOR:
+                amount = self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points)
+                if amount:
+                    self.character["honor"] = max(
+                        0, int(self.character.get("honor", 0) or 0) + amount)
+            elif etype == spells.SPELL_EFFECT_UNLEARN_SPECIALIZATION:
+                unlearn = int(effect.get("trigger_spell") or 0)
+                if unlearn and hasattr(self, "_unlearn_spell"):
+                    await self._unlearn_spell(unlearn)
+            elif etype == spells.SPELL_EFFECT_TALENT_SPEC_COUNT:
+                if hasattr(self, "_update_spec_count"):
+                    count = self._spell_effect_value(
+                        template, index, effect, caster_level,
+                        combo_points)
+                    await self._update_spec_count(max(1, int(count)))
+            elif etype == spells.SPELL_EFFECT_TALENT_SPEC_SELECT:
+                if hasattr(self, "_activate_talent_group"):
+                    spec = self._spell_effect_value(
+                        template, index, effect, caster_level,
+                        combo_points) - 1
+                    await self._activate_talent_group(max(0, int(spec)))
+            elif etype == spells.SPELL_EFFECT_SEND_EVENT:
+                event_id = int(effect.get("misc_value") or 0)
+                if event_id:
+                    await self._spell_send_event(event_id, template)
+            elif etype == spells.SPELL_EFFECT_INEBRIATE:
+                amount = max(0, self._spell_effect_value(
+                    template, index, effect, caster_level, combo_points))
+                if amount <= 0:
+                    continue
+                victim = int(target_guid or self.player_guid)
+                kind = self._spell_target_kind(victim)
+                item_entry = self._cast_item_entry(cast)
+                if kind == "player" and hasattr(self, "_set_drunk_value"):
+                    await self._set_drunk_value(
+                        int(self.character.get("drunk", 0) or 0) + amount,
+                        item_entry)
+                elif kind == "peer":
+                    peer = self._peer_session_for_guid(victim)
+                    if peer is not None and hasattr(peer, "_set_drunk_value"):
+                        await peer._set_drunk_value(
+                            int(peer.character.get("drunk", 0) or 0) + amount,
+                            item_entry)
+            elif etype in (spells.SPELL_EFFECT_KILL_CREDIT,
+                           spells.SPELL_EFFECT_KILL_CREDIT_2):
+                entry = int(effect.get("misc_value") or 0)
+                if not entry:
+                    continue
+                if hasattr(self, "_quest_credit_kill_entry"):
+                    await self._quest_credit_kill_entry(entry, 0)
+                if (etype == spells.SPELL_EFFECT_KILL_CREDIT_2
+                        and hasattr(self, "_group_member_sessions")):
+                    center = self._player_position()
+                    for peer in self._group_member_sessions(
+                            exclude_self=True):
+                        character = getattr(peer, "character", None)
+                        if not character:
+                            continue
+                        pos = (float(character.get("x", 0.0) or 0.0),
+                               float(character.get("y", 0.0) or 0.0),
+                               float(character.get("z", 0.0) or 0.0))
+                        if self._distance(center, pos) > 100.0:
+                            continue
+                        if hasattr(peer, "_quest_credit_kill_entry"):
+                            await peer._quest_credit_kill_entry(entry, 0)
+            elif etype in (spells.SPELL_EFFECT_TRIGGER_SPELL,
+                           spells.SPELL_EFFECT_TRIGGER_SPELL_WITH_VALUE,
+                           spells.SPELL_EFFECT_TRIGGER_SPELL_2):
                 triggered = int(effect["trigger_spell"])
                 if triggered:
                     await self._cast_triggered(triggered, target_guid)
+            elif etype in (spells.SPELL_EFFECT_TRIGGER_MISSILE,
+                           spells.SPELL_EFFECT_TRIGGER_MISSILE_SPELL_WITH_VALUE):
+                triggered = int(effect["trigger_spell"])
+                if triggered:
+                    await self._cast_triggered(
+                        triggered, target_guid or self.player_guid)
+            elif etype == spells.SPELL_EFFECT_TRANSMITTED_OBJECT:
+                entry = int(effect.get("misc_value") or 0)
+                if entry and hasattr(self, "_summon_gameobject"):
+                    duration = spells.summon_duration_ms(
+                        self.config.database.world_path,
+                        template.duration_index, caster_level)
+                    if cast is not None and getattr(cast, "has_dest", False):
+                        x, y, z = (float(cast.x), float(cast.y),
+                                   float(cast.z))
+                    else:
+                        x, y, z = self._player_position()
+                    await self._summon_gameobject(
+                        entry, x, y, z,
+                        float(self.character.get("o", 0.0) or 0.0),
+                        duration)
+            elif etype in (spells.SPELL_EFFECT_SUMMON_OBJECT_WILD,
+                           spells.SPELL_EFFECT_SUMMON_OBJECT_SLOT1,
+                           spells.SPELL_EFFECT_SUMMON_OBJECT_SLOT2,
+                           spells.SPELL_EFFECT_SUMMON_OBJECT_SLOT3,
+                           spells.SPELL_EFFECT_SUMMON_OBJECT_SLOT4):
+                entry = int(effect.get("misc_value") or 0)
+                if entry and hasattr(self, "_summon_gameobject"):
+                    duration = spells.summon_duration_ms(
+                        self.config.database.world_path,
+                        template.duration_index, caster_level)
+                    x, y, z = (cast.x, cast.y, cast.z) if (
+                        cast is not None and getattr(cast, "has_dest", False)
+                    ) else self._player_position()
+                    await self._summon_gameobject(
+                        entry, x, y, z,
+                        float(self.character.get("o", 0.0) or 0.0),
+                        duration)
+            elif etype == spells.SPELL_EFFECT_CREATE_TAMED_PET:
+                entry = int(effect.get("misc_value") or 0)
+                if entry:
+                    await self._summon_creature(
+                        entry, -1, is_pet=True, stationary=False)
             elif etype in (spells.SPELL_EFFECT_SUMMON,
                            spells.SPELL_EFFECT_SUMMON_PET):
                 entry = int(effect.get("misc_value") or 0)
@@ -1623,14 +2379,6 @@ class SpellsMixin:
                         is_pet=etype == spells.SPELL_EFFECT_SUMMON_PET,
                         stationary=template.is_totem(),
                     )
-            elif etype in (spells.SPELL_EFFECT_SUMMON_OBJECT_WILD,
-                           spells.SPELL_EFFECT_SUMMON_OBJECT_SLOT1):
-                # Gameobjects (traps, ritual circles, chests) are not part of
-                # this server's object model.
-                self.log.debug(
-                    f"Spell {template.id} summons gameobject "
-                    f"{int(effect.get('misc_value') or 0)}; ignored"
-                )
             elif etype == spells.SPELL_EFFECT_ADD_COMBO_POINTS:
                 # ``Spell::EffectAddComboPoints``: the effect's own rolled value
                 # is the number of points added (Sinister Strike adds 1).
@@ -1663,6 +2411,11 @@ class SpellsMixin:
                         await self._apply_aura_from_effect(
                             template, effect, index, player_guid, aura_target,
                             caster_level, combo_points, target_kind=target_kind)
+        if target_guid and int(target_guid) != player_guid \
+                and hasattr(self, "_do_target_trigger_auras"):
+            await self._do_target_trigger_auras(template, int(target_guid))
+        if crafted and hasattr(self, "_advance_craft_skill"):
+            await self._advance_craft_skill(template)
         # Poison/item procs are checked once per weapon ability, not once per
         # effect (a finisher with damage + combo points should only roll once).
         if (weapon_proc_slot and target_guid
@@ -1679,8 +2432,9 @@ class SpellsMixin:
         """Damage one target of a direct-damage effect would take."""
         if etype in (spells.SPELL_EFFECT_SCHOOL_DAMAGE,
                      spells.SPELL_EFFECT_HEALTH_LEECH):
-            return max(0, template.effect_value(index, caster_level,
-                                                combo_points))
+            return max(0, self._spell_effect_value(
+                template, index, effect, caster_level, combo_points,
+                damage=True))
         weapon = self._player_weapon_stats()
         roll = random.uniform(weapon["min"], weapon["max"])
         if etype == spells.SPELL_EFFECT_WEAPON_PERCENT_DAMAGE:
@@ -1693,14 +2447,484 @@ class SpellsMixin:
             normalized = (roll / delay) * 2.4
             normalized += (int(self.character.get("attack_power", 0) or 0)
                            / 14.0 * 2.4)
-            return max(1, int(normalized + template.effect_value(
-                index, caster_level, combo_points)))
+            return max(1, int(normalized + self._spell_effect_value(
+                template, index, effect, caster_level, combo_points,
+                damage=True)))
         amount = int(roll)
-        amount += template.effect_value(index, caster_level, combo_points)
+        amount += self._spell_effect_value(
+            template, index, effect, caster_level, combo_points,
+            damage=True)
         amount += max(1, int(caster_level * 0.5))
         amount += (int(self.character.get("attack_power", 0) or 0) / 14.0
                    * float(weapon.get("delay", 2.0) or 2.0))
         return max(1, int(amount))
+
+    def _group_area_sessions(self, raid: bool):
+        """Sessions that receive an ``APPLY_AREA_AURA_PARTY/RAID`` effect."""
+        manager = (self._group_manager()
+                   if hasattr(self, "_group_manager") else None)
+        if manager is None or not self.player_guid:
+            return [self]
+        group = manager.group_for(int(self.player_guid))
+        if group is None:
+            return [self]
+        map_id = int((self.character or {}).get("map", 0) or 0)
+        sessions = list(manager.member_sessions(group, map_id))
+        if group.raid and not raid:
+            member = group.members.get(int(self.player_guid))
+            subgroup = int(getattr(member, "subgroup", 0) or 0)
+            sessions = [
+                session for session in sessions
+                if int(getattr(
+                    group.members.get(int(session.player_guid)), "subgroup",
+                    subgroup) or 0) == subgroup
+            ]
+        if self not in sessions:
+            sessions.append(self)
+        return sessions
+
+    async def _apply_group_area_aura(self, cast, template, index: int,
+                                     effect: dict, caster_level: int,
+                                     combo_points: int,
+                                     etype: int) -> None:
+        """Apply one party/raid area aura to eligible group members."""
+        if etype == spells.SPELL_EFFECT_APPLY_AREA_AURA_OWNER:
+            sessions = [self]
+        else:
+            sessions = self._group_area_sessions(
+                etype == spells.SPELL_EFFECT_APPLY_AREA_AURA_RAID)
+        radius = template.effect_radius(index)
+        if radius <= 0.0:
+            radius = 100.0
+        center = self._area_center(template, index, cast, 0)
+        for session in sessions:
+            target_guid = int(getattr(session, "player_guid", 0) or 0)
+            if not target_guid:
+                continue
+            if session is not self:
+                character = getattr(session, "character", None)
+                if not character:
+                    continue
+                pos = (float(character.get("x", 0.0) or 0.0),
+                       float(character.get("y", 0.0) or 0.0),
+                       float(character.get("z", 0.0) or 0.0))
+                if self._distance(center, pos) > radius + 0.5:
+                    continue
+            if hasattr(session, "_apply_periodic_aura"):
+                session._apply_periodic_aura(
+                    template, effect, index, caster_level, target_guid,
+                    combo_points)
+            if hasattr(session, "_apply_aura_from_effect"):
+                await session._apply_aura_from_effect(
+                    template, effect, index, self.player_guid, target_guid,
+                    caster_level, combo_points, target_kind="player")
+
+    async def _apply_nearby_area_aura(self, cast, template, index: int,
+                                      effect: dict, caster_level: int,
+                                      combo_points: int,
+                                      etype: int) -> None:
+        """Apply friend/enemy/pet area auras (effects 128/129/119)."""
+        radius = template.effect_radius(index)
+        if radius <= 0.0:
+            radius = 100.0
+        center = self._area_center(template, index, cast, 0)
+
+        async def apply(target_kind: str, target_guid: int,
+                        session=None) -> None:
+            owner = session if session is not None else self
+            if hasattr(owner, "_apply_periodic_aura"):
+                owner._apply_periodic_aura(
+                    template, effect, index, caster_level, target_guid,
+                    combo_points)
+            if hasattr(owner, "_apply_aura_from_effect"):
+                await owner._apply_aura_from_effect(
+                    template, effect, index, int(self.player_guid),
+                    target_guid, caster_level, combo_points,
+                    target_kind=target_kind)
+
+        if etype == spells.SPELL_EFFECT_APPLY_AREA_AURA_PET:
+            pet = (self._active_pet() if hasattr(self, "_active_pet")
+                   else None)
+            if pet is None:
+                return
+            low, spawn, _state = pet
+            guid = self._creature_object_guid(low, int(spawn["entry"]))
+            await apply("creature", int(guid))
+            return
+
+        if etype == spells.SPELL_EFFECT_APPLY_AREA_AURA_FRIEND:
+            await apply("player", int(self.player_guid))
+            for peer in (self.peers() if hasattr(self, "peers") else ()):
+                peer_pos = (
+                    float(peer.character.get("x", 0.0) or 0.0),
+                    float(peer.character.get("y", 0.0) or 0.0),
+                    float(peer.character.get("z", 0.0) or 0.0))
+                if self._distance(center, peer_pos) > radius + 0.5:
+                    continue
+                await apply("player", int(peer.player_guid), session=peer)
+            return
+
+        # Enemy area aura: debuff hostile creatures around the caster.  NPCs
+        # with service flags (vendors, trainers, questgivers) are not hostile.
+        for low, spawn in self._select_area_targets(center, radius, "enemy"):
+            if int(spawn.get("npc_flags") or 0):
+                continue
+            guid = self._creature_object_guid(low, int(spawn["entry"]))
+            await apply("creature", int(guid))
+
+    def _cast_item_entry(self, cast) -> int:
+        """Item entry of the cast item, used for inebriation log packets."""
+        item_guid = int(getattr(cast, "item_guid", 0) or 0)
+        if not item_guid:
+            return 0
+        for item in ((self.character or {}).get("inventory") or {}).values():
+            if int(item.get("guid") or 0) == item_guid:
+                return int(item.get("item_entry") or 0)
+        return 0
+
+    def _creature_power_state(self, low_guid: int):
+        """``(ai_or_like, current, maximum, power_type)`` for a creature."""
+        combat = self._get_combat_state()
+        state = combat.get("aggro", {}).get(int(low_guid))
+        ai = state.get("ai") if state is not None else None
+        if ai is not None:
+            return ai, int(ai["mana"]), int(ai["max_mana"]), \
+                int(ai.get("power_type") or 0)
+        spawn = self._get_creature_spawn(int(low_guid))
+        if spawn is None:
+            return None, 0, 0, 0
+        level = max(1, int(spawn["min_level"] or 1)
+                    if "min_level" in spawn.keys() else 1)
+        unit_class = int(spawn["unit_class"] or 1) \
+            if "unit_class" in spawn.keys() else 1
+        max_mana = max(0, int(
+            spells.get_creature_base_mana(
+                self.config.database.world_path, level, unit_class)
+            * float(spawn["energy_multiplier"] or 1.0)))
+        current = int(spawn["current_power"] or 0)
+        if not 0 < current <= max_mana:
+            current = max_mana
+        power_type = int(spawn["unit_power_type"] or 0) \
+            if "unit_power_type" in spawn.keys() else 0
+        return {
+            "entry": int(spawn["entry"]),
+            "power_type": power_type,
+            "mana": current,
+            "max_mana": max_mana,
+        }, current, max_mana, power_type
+
+    async def _burn_target_power(self, target_guid: int, template,
+                                 index: int, effect: dict,
+                                 caster_level: int,
+                                 combo_points: int) -> int:
+        """Burn the effect's power type and return the damage it causes."""
+        power_type = int(effect.get("misc_value") or 0)
+        kind = self._spell_target_kind(target_guid)
+        if kind in ("player", "peer"):
+            owner = self if kind == "player" else \
+                self._peer_session_for_guid(target_guid)
+            if owner is None or not owner.character:
+                return 0
+            if int(owner._power_type()) != power_type:
+                return 0
+            current = int(owner.character.get("power", 0))
+            maximum = int(owner._max_power())
+        else:
+            low = creature.creature_low_guid(int(target_guid))
+            ai, current, maximum, creature_type = self._creature_power_state(low)
+            if ai is None or creature_type != power_type:
+                return 0
+        burn = max(0, int(self._spell_effect_value(
+            template, index, effect, caster_level, combo_points)))
+        if int(template.id) == 8129:
+            # Mana Burn: burn a percentage of the target's pool, capped at
+            # twice that percentage of the caster's own pool.
+            pct = max(0, burn)
+            burn = int(maximum * pct / 100.0)
+            burn = min(burn, int(
+                self._max_power() * (pct * 2) / 100.0))
+        burn = min(burn, current)
+        if burn <= 0:
+            return 0
+        if kind == "player":
+            await self._set_player_power(current - burn)
+        elif kind == "peer":
+            await self._peer_session_for_guid(target_guid)._set_player_power(
+                current - burn)
+        else:
+            ai["mana"] = current - burn
+            self._set_creature_power(low, ai["mana"])
+            await self._send_creature_power(low, ai)
+        multiplier = float(effect.get("multiple_value") or 1.0)
+        if multiplier <= 0.0:
+            multiplier = 1.0
+        return int(burn * multiplier)
+
+    async def _drain_target_power(self, target_guid: int, template,
+                                  index: int, effect: dict,
+                                  caster_level: int,
+                                  combo_points: int) -> int:
+        """``SPELL_EFFECT_POWER_DRAIN``: remove power and return its amount."""
+        power_type = int(effect.get("misc_value") or 0)
+        kind = self._spell_target_kind(target_guid)
+        if kind in ("player", "peer"):
+            owner = self if kind == "player" else \
+                self._peer_session_for_guid(target_guid)
+            if owner is None or not owner.character:
+                return 0
+            if int(owner._power_type()) != power_type:
+                return 0
+            current = int(owner.character.get("power", 0))
+        else:
+            low = creature.creature_low_guid(int(target_guid))
+            ai, current, _maximum, creature_type = self._creature_power_state(
+                low)
+            if ai is None or creature_type != power_type:
+                return 0
+        drain = max(0, int(self._spell_effect_value(
+            template, index, effect, caster_level, combo_points)))
+        drain += max(0, self._spell_power_bonus(effect))
+        drained = min(current, drain)
+        if drained <= 0:
+            return 0
+        if kind == "player":
+            await self._set_player_power(current - drained)
+        elif kind == "peer":
+            await self._peer_session_for_guid(target_guid)._set_player_power(
+                current - drained)
+        else:
+            ai["mana"] = current - drained
+            self._set_creature_power(low, ai["mana"])
+            await self._send_creature_power(low, ai)
+        gain = int(drained * float(effect.get("multiple_value") or 0.0))
+        if (gain > 0 and int(target_guid) != int(self.player_guid or 0)
+                and int(self._power_type()) == power_type):
+            current = int(self.character.get("power", 0))
+            await self._set_player_power(min(self._max_power(),
+                                             current + gain))
+            await self._send_spell_energize_log(
+                self.player_guid, self.player_guid, template.id, power_type,
+                gain)
+        return drained
+
+    async def _give_target_power(self, target_guid: int, power_type: int,
+                                 amount: int, template) -> None:
+        """Add ``amount`` of one power type to a player, peer or creature."""
+        if amount <= 0:
+            return
+        kind = self._spell_target_kind(target_guid)
+        if kind == "player":
+            if int(self._power_type()) != int(power_type):
+                return
+            current = int(self.character.get("power", 0))
+            await self._set_player_power(min(self._max_power(),
+                                             current + amount))
+        elif kind == "peer":
+            peer = self._peer_session_for_guid(target_guid)
+            if peer is None or int(peer._power_type()) != int(power_type):
+                return
+            await peer._set_player_power(min(
+                peer._max_power(),
+                int(peer.character.get("power", 0)) + amount))
+        else:
+            low = creature.creature_low_guid(int(target_guid))
+            ai, current, maximum, creature_type = self._creature_power_state(
+                low)
+            if ai is None or creature_type != int(power_type):
+                return
+            ai["mana"] = min(maximum, current + amount)
+            self._set_creature_power(low, ai["mana"])
+            await self._send_creature_power(low, ai)
+        await self._send_spell_energize_log(
+            target_guid, self.player_guid, template.id, power_type, amount)
+
+    async def _pull_target_to_caster(self, target_guid: int) -> None:
+        """``SPELL_EFFECT_PULL_TOWARDS``: drag a target in front of the caster."""
+        kind = self._spell_target_kind(target_guid)
+        if kind == "creature":
+            low = creature.creature_low_guid(int(target_guid))
+            spawn = self._get_creature_spawn(low)
+            if spawn is None:
+                return
+            pos = self._creature_position(low)
+        elif kind == "peer":
+            peer = self._peer_session_for_guid(target_guid)
+            if peer is None or not peer.character:
+                return
+            pos = (float(peer.character.get("x", 0.0) or 0.0),
+                   float(peer.character.get("y", 0.0) or 0.0),
+                   float(peer.character.get("z", 0.0) or 0.0))
+        else:
+            return
+        caster = self._player_position()
+        dx = pos[0] - caster[0]
+        dy = pos[1] - caster[1]
+        length = max(0.001, (dx * dx + dy * dy) ** 0.5)
+        dest = (caster[0] + dx / length * 3.0,
+                caster[1] + dy / length * 3.0, caster[2])
+        facing = math.atan2(pos[1] - dest[1], pos[0] - dest[0])
+        if kind == "peer":
+            await self._peer_session_for_guid(target_guid)._teleport_nearby(
+                dest[0], dest[1], dest[2], facing)
+            return
+        state = self._get_combat_state().get("aggro", {}).get(low)
+        if state is not None:
+            state["pos"] = dest
+            state["chase_until"] = time.monotonic() + 0.25
+        await self.send_packet(
+            Opcodes.SMSG_MONSTER_MOVE,
+            object_update.build_monster_move(
+                self._creature_object_guid(low, int(spawn["entry"])),
+                pos[0], pos[1], pos[2],
+                math.atan2(dest[1] - pos[1], dest[0] - pos[0]),
+                dest[0], dest[1], dest[2], duration_ms=200,
+                move_id=self._next_move_id()),
+        )
+
+    def _modify_reputation(self, faction: int, amount: int) -> None:
+        if not self.character:
+            return
+        reputation = self.character.setdefault("reputation", {})
+        reputation[int(faction)] = int(
+            reputation.get(int(faction), 0) or 0) + int(amount)
+
+    async def _heal_unit(self, target_guid: int, amount: int, template,
+                         critical: bool = False) -> None:
+        """Heal a player, peer or creature target and send the heal log."""
+        amount = max(0, int(amount))
+        if amount <= 0:
+            return
+        kind = self._spell_target_kind(target_guid)
+        player_guid = int(self.player_guid)
+        if kind == "peer":
+            peer = (self._peer_session_for_guid(target_guid)
+                    if hasattr(self, "_peer_session_for_guid") else None)
+            if peer is None:
+                return
+            healed, overheal = await peer._heal_player(
+                amount, healer_guid=player_guid)
+            await self._send_spell_heal_log(
+                target_guid, player_guid, template.id, healed, overheal,
+                critical=critical)
+            return
+        if kind == "player":
+            healed, overheal = await self._heal_player(amount)
+            await self._send_spell_heal_log(
+                target_guid or player_guid, player_guid, template.id,
+                healed, overheal, critical=critical)
+            return
+        low = creature.creature_low_guid(int(target_guid))
+        spawn = self._get_creature_spawn(low)
+        if spawn is None:
+            return
+        current = self._creature_health(low)
+        maximum = self._creature_max_health(spawn)
+        healed = min(maximum - current, amount)
+        if healed > 0:
+            self._set_creature_health(low, current + healed)
+            await self._send_creature_fields(low, {
+                F.UNIT_FIELD_HEALTH: current + healed,
+                F.UNIT_FIELD_MAXHEALTH: maximum,
+            })
+        await self._send_spell_heal_log(
+            target_guid, player_guid, template.id, max(0, healed),
+            max(0, amount - healed), critical=critical)
+
+    async def _learn_pet_spell(self, spell_id: int,
+                               target_guid: int = 0) -> None:
+        """``SPELL_EFFECT_LEARN_PET_SPELL``: add a spell to the pet's bar."""
+        if not hasattr(self, "_pet_for_guid"):
+            return
+        pet = (self._pet_for_guid(int(target_guid))
+               if target_guid else None)
+        if pet is None and hasattr(self, "_active_pet"):
+            pet = self._active_pet()
+        if pet is None:
+            return
+        low, spawn, state = pet
+        spell_id = int(spell_id)
+        pet_spells = state.setdefault("pet_spells", [])
+        if spell_id not in pet_spells:
+            pet_spells.append(spell_id)
+        states = state.setdefault("pet_spell_states", {})
+        states.setdefault(spell_id, 0x01)     # ACT_PASSIVE
+        if int(spell_id):
+            await self.send_packet(
+                Opcodes.SMSG_PET_LEARNED_SPELL, struct.pack("<I", spell_id))
+        if hasattr(self, "_pet_build_default_bar"):
+            state["pet_action_bar"] = self._pet_build_default_bar(state)
+        if hasattr(self, "_send_pet_spells"):
+            await self._send_pet_spells(int(low))
+
+    async def _spell_sanctuary(self) -> None:
+        """``SPELL_EFFECT_SANCTUARY``: leave combat and drop all threat."""
+        combat = self._get_combat_state()
+        if combat["auto_attacking"] or combat["ranged_attacking"]:
+            await self.handle_attack_stop(b"")
+        player_guid = int(self.player_guid or 0)
+        manager = (self._creature_combat_manager()
+                   if hasattr(self, "_creature_combat_manager") else None)
+        for low in list(combat.get("aggro", {})):
+            state = combat["aggro"].get(int(low))
+            if state is not None:
+                state.get("threat_table", {}).pop(player_guid, None)
+                if int(state.get("taunt_target") or 0) == player_guid:
+                    state["taunt_target"] = 0
+                    state["taunt_until"] = 0.0
+                if not state.get("threat_table"):
+                    combat["aggro"].pop(int(low), None)
+                    if manager is not None:
+                        manager.forget(int(low))
+                    continue
+            if manager is not None:
+                manager.select_target(state)
+        combat["target_guid"] = 0
+        combat["auto_attacking"] = False
+        combat["ranged_attacking"] = False
+        combat["in_combat"] = False
+        await self._update_player_aiface()
+
+    async def _charge_target(self, target_guid: int) -> None:
+        """``SPELL_EFFECT_CHARGE``: move next to the target and attack it."""
+        await self._move_next_to_target(target_guid, attack=True)
+
+    async def _jump_to_target(self, target_guid: int) -> None:
+        """``SPELL_EFFECT_JUMP``: jump next to the target without attacking."""
+        await self._move_next_to_target(target_guid, attack=False)
+
+    async def _move_next_to_target(self, target_guid: int,
+                                   attack: bool) -> None:
+        kind = self._spell_target_kind(target_guid)
+        if kind == "peer":
+            peer = (self._peer_session_for_guid(target_guid)
+                    if hasattr(self, "_peer_session_for_guid") else None)
+            if peer is None or not peer.character:
+                return
+            target = (float(peer.character.get("x", 0.0) or 0.0),
+                      float(peer.character.get("y", 0.0) or 0.0),
+                      float(peer.character.get("z", 0.0) or 0.0))
+            reach = 1.5
+        elif kind == "creature":
+            low = creature.creature_low_guid(int(target_guid))
+            spawn = self._get_creature_spawn(low)
+            if spawn is None:
+                return
+            target = self._creature_position(low)
+            reach = max(0.5, self._melee_reach(spawn))
+        else:
+            return
+        caster = self._player_position()
+        dx = caster[0] - target[0]
+        dy = caster[1] - target[1]
+        length = max(0.001, (dx * dx + dy * dy) ** 0.5)
+        stop = max(0.4, reach - 0.3)
+        x = target[0] + dx / length * stop
+        y = target[1] + dy / length * stop
+        facing = math.atan2(target[1] - y, target[0] - x)
+        await self._teleport_nearby(x, y, target[2], facing)
+        if attack and kind == "creature":
+            # ``EffectCharge`` attacks once the movement phase completes.
+            await self.handle_attack_swing(struct.pack("<Q", int(target_guid)))
 
     def _area_center(self, template, index: int, cast, target_guid: int):
         """Reference position for an area/cone effect."""
@@ -1826,7 +3050,7 @@ class SpellsMixin:
                          spells.SPELL_EFFECT_HEALTH_LEECH):
                 base_amount += self._spell_power_bonus(effect)
             base_amount = self._apply_damage_done(
-                int(template.school) or 1, base_amount)
+                spells.school_mask(template.school) or 1, base_amount)
         for low_guid, spawn in targets:
             guid = self._creature_object_guid(low_guid, int(spawn["entry"]))
             if etype in (spells.SPELL_EFFECT_SCHOOL_DAMAGE,
@@ -1894,7 +3118,7 @@ class SpellsMixin:
             etype, template, index, effect, caster_level, combo_points)
         if etype == spells.SPELL_EFFECT_SCHOOL_DAMAGE:
             base += self._spell_power_bonus(effect)
-        base = self._apply_damage_done(int(template.school) or 1, base)
+        base = self._apply_damage_done(spells.school_mask(template.school) or 1, base)
         hit: list[int] = []
         current = int(target_guid)
         for jump in range(max(1, chain_count)):
@@ -1954,8 +3178,13 @@ class SpellsMixin:
             caster_level)
         if duration_ms <= 0:
             duration_ms = 8000
+        duration_ms = int(self._spell_mod_value(
+            template, spells.SPELLMOD_DURATION, duration_ms))
         interval = max(250, int(effect.get("amplitude") or 1000)) / 1000.0
-        amount = template.effect_value(index, caster_level)
+        amount = self._spell_effect_value(
+            template, index, effect, caster_level,
+            damage=int(effect.get("apply_aura") or 0)
+            == spells.SPELL_AURA_PERIODIC_DAMAGE)
         school = int(template.school) or 1
         aura = int(effect.get("apply_aura") or 0)
         slow_amount = 0
@@ -1993,7 +3222,7 @@ class SpellsMixin:
         if amount <= 0:
             return
         if caster_guid is None or int(caster_guid) == int(self.player_guid or 0):
-            amount = self._apply_damage_done(int(school) or 1, int(amount))
+            amount = self._apply_damage_done(spells.school_mask(school) or 1, int(amount))
         if amount <= 0:
             return
         now = time.monotonic()
@@ -2128,19 +3357,29 @@ class SpellsMixin:
         if aura not in (spells.SPELL_AURA_PERIODIC_DAMAGE,
                         spells.SPELL_AURA_PERIODIC_HEAL,
                         spells.SPELL_AURA_PERIODIC_LEECH,
-                        spells.SPELL_AURA_PERIODIC_ENERGIZE):
+                        spells.SPELL_AURA_PERIODIC_ENERGIZE,
+                        spells.SPELL_AURA_OBS_MOD_HEALTH,
+                        spells.SPELL_AURA_PERIODIC_DAMAGE_PERCENT):
             return
         if not target_guid:
             return
         amplitude = max(250, int(effect["amplitude"] or 2000)) / 1000.0
+        aura_mods = (self._player_aura_mods()
+                     if hasattr(self, "_player_aura_mods") else {})
+        haste = float(aura_mods.get("spell_haste", 0.0) or 0.0)
+        if haste > 0.0:
+            amplitude = max(0.25, amplitude / (1.0 + haste / 100.0))
+        can_crit = bool(aura_mods.get("periodic_crit"))
         amount = template.effect_value(index, caster_level, combo_points)
+        percent = aura in (spells.SPELL_AURA_OBS_MOD_HEALTH,
+                           spells.SPELL_AURA_PERIODIC_DAMAGE_PERCENT)
         if aura == spells.SPELL_AURA_PERIODIC_HEAL:
             amount += self._spell_power_bonus(effect, healing=True)
         elif aura in (spells.SPELL_AURA_PERIODIC_DAMAGE,
                       spells.SPELL_AURA_PERIODIC_LEECH):
             amount += self._spell_power_bonus(effect)
             amount = self._apply_damage_done(
-                int(template.school) or 1, max(0, amount))
+                spells.school_mask(template.school) or 1, max(0, amount))
         if amount <= 0:
             return
         duration_ms = spells.spell_duration_ms(
@@ -2162,11 +3401,15 @@ class SpellsMixin:
                 dot["next_tick"] = now + float(amplitude)
                 dot["expires"] = now + duration_ms / 1000.0
                 dot["school"] = int(template.school)
-                dot["is_heal"] = aura == spells.SPELL_AURA_PERIODIC_HEAL
+                dot["is_heal"] = aura in (
+                    spells.SPELL_AURA_PERIODIC_HEAL,
+                    spells.SPELL_AURA_OBS_MOD_HEALTH)
                 dot["leech"] = aura == spells.SPELL_AURA_PERIODIC_LEECH
+                dot["percent"] = bool(percent)
                 dot["energize"] = (int(effect.get("misc_value") or 0)
                                    if aura == spells.SPELL_AURA_PERIODIC_ENERGIZE
                                    else None)
+                dot["can_crit"] = can_crit
                 return
         combat["dots"].append({
             "target_guid": int(target_guid),
@@ -2177,24 +3420,28 @@ class SpellsMixin:
             "interval": float(amplitude),
             "next_tick": now + float(amplitude),
             "expires": now + duration_ms / 1000.0,
-            "is_heal": aura == spells.SPELL_AURA_PERIODIC_HEAL,
+            "is_heal": aura in (spells.SPELL_AURA_PERIODIC_HEAL,
+                                spells.SPELL_AURA_OBS_MOD_HEALTH),
             "leech": aura == spells.SPELL_AURA_PERIODIC_LEECH,
+            "percent": bool(percent),
             "energize": (int(effect.get("misc_value") or 0)
                          if aura == spells.SPELL_AURA_PERIODIC_ENERGIZE
                          else None),
+            "can_crit": can_crit,
         })
 
     async def _deal_damage_to_target(self, target_guid: int, damage: int,
                                      school: int, spell_id: int,
                                      caster_guid: int,
-                                     periodic: bool = False) -> bool:
+                                     periodic: bool = False,
+                                     critical: bool = False) -> bool:
         """Damage a creature (or the player) and write the combat-log packet."""
         template = spells.get_spell_template(
             self.config.database.world_path, int(spell_id))
         if template is not None and hasattr(self, "_deal_spell_damage"):
             return await self._deal_spell_damage(
                 target_guid, damage, school or 1, template, caster_guid,
-                periodic=periodic)
+                critical=critical, periodic=periodic)
         if self._is_player_guid(target_guid):
             await self._damage_player(damage, f"spell {spell_id}")
             return False
@@ -2202,7 +3449,8 @@ class SpellsMixin:
             target_guid, damage, caster_guid, threat_kind="spell")
         await self._send_spell_damage_log(
             target_guid, caster_guid, spell_id, damage, school or 1,
-            periodic=1 if periodic else 0
+            periodic=1 if periodic else 0,
+            critical=1 if critical else 0,
         )
         return died
 
@@ -2225,6 +3473,10 @@ class SpellsMixin:
         # The five-second regen rule starts here too (patch 1.4.0), not at cast
         # start, and a spell that cannot be paid for any more simply does not go
         # off (the client still has to be told, hence the GO we skip).
+        if not await self._consume_spell_reagents(template):
+            await self._cast_failed(pending["cast_id"], template.id,
+                                    SPELL_FAILED_REAGENTS)
+            return
         if not await self._take_power(template):
             await self._cast_failed(pending["cast_id"], template.id,
                                     SPELL_FAILED_NO_POWER)
@@ -2253,6 +3505,14 @@ class SpellsMixin:
         # Player casts tag the dot with the player; creature spells carry their
         # own caster guid so the combat log names the right source.
         caster_guid = int(dot.get("caster_guid") or self.player_guid)
+        if dot.get("percent"):
+            maximum = self._target_max_health(target_guid)
+            if maximum <= 0:
+                return
+            if dot["is_heal"]:
+                amount = int(maximum * amount / 100.0)
+            else:
+                amount = int(math.ceil(maximum * amount / 100.0))
         if dot.get("energize") is not None:
             power_type = int(dot["energize"])
             if self._is_player_guid(target_guid) \
@@ -2264,8 +3524,26 @@ class SpellsMixin:
                     target_guid, caster_guid, dot["spell_id"], power_type,
                     amount)
             return
+        critical = False
+        if dot.get("can_crit") and not dot["is_heal"]:
+            chance = float(self.character.get(
+                "spell_crit_chance", 0.0) or 0.0)
+            if chance and random.uniform(0.0, 100.0) < chance:
+                amount = int(amount * 1.5)
+                critical = True
         if dot["is_heal"]:
-            if self._is_player_guid(target_guid):
+            kind = self._spell_target_kind(target_guid)
+            if kind == "peer":
+                peer = (self._peer_session_for_guid(target_guid)
+                        if hasattr(self, "_peer_session_for_guid") else None)
+                if peer is not None:
+                    healed, overheal = await peer._heal_player(
+                        amount, healer_guid=caster_guid)
+                    await self._send_spell_heal_log(
+                        target_guid, caster_guid, dot["spell_id"], healed,
+                        overheal)
+                return
+            if kind == "player":
                 healed, _ = await self._heal_player(amount)
                 await self._send_spell_heal_log(
                     target_guid, caster_guid, dot["spell_id"], healed, 0,
@@ -2290,7 +3568,7 @@ class SpellsMixin:
         if self._is_player_guid(target_guid):
             await self._deal_damage_to_target(
                 target_guid, amount, dot["school"] or 1, dot["spell_id"],
-                caster_guid, periodic=True)
+                caster_guid, periodic=True, critical=critical)
             if dot.get("leech") and caster_guid:
                 if self._is_player_guid(caster_guid):
                     healed, _ = await self._heal_player(amount)
@@ -2308,7 +3586,7 @@ class SpellsMixin:
             return
         died = await self._deal_damage_to_target(
             target_guid, amount, dot["school"] or 1, dot["spell_id"],
-            caster_guid, periodic=True)
+            caster_guid, periodic=True, critical=critical)
         if dot.get("leech") and caster_guid and self._is_player_guid(caster_guid):
             healed, _ = await self._heal_player(amount)
             await self._send_spell_heal_log(
@@ -2461,7 +3739,9 @@ class SpellsMixin:
                                           is_crit: bool = False,
                                           school: int = 1,
                                           victim_state: int = 0,
-                                          hit_info: int = 0) -> None:
+                                          hit_info: int = 0,
+                                          absorbed: int = 0,
+                                          blocked: int = 0) -> None:
         """Send ``SMSG_ATTACKERSTATEUPDATE`` for one melee hit.
 
         Layout from CMaNGOS 3.3.5 ``Unit::SendAttackStateUpdate``: ``uint32
@@ -2473,8 +3753,14 @@ class SpellsMixin:
         ``overdamage`` is ``max(0, damage - victim_health)`` measured *before*
         the damage is applied -- the newer core's ``-1`` sentinel is a post-3.3.5
         convention and the 3.3.5 client renders it as a nonsense overkill value.
+
+        When ``absorbed`` is non-zero the packet sets ``HITINFO_ABSORB`` and
+        appends the absorbed amount after the sub-damage entries.
         """
         flags = int(hit_info)
+        absorbed = max(0, int(absorbed or 0))
+        if absorbed:
+            flags |= 0x00000020          # HITINFO_ABSORB
         if not is_miss:
             flags |= 0x00000002          # HITINFO_AFFECTS_VICTIM
             if victim_state == 0:
@@ -2496,7 +3782,11 @@ class SpellsMixin:
         out += struct.pack("<I", school & 0xFF)
         out += struct.pack("<f", float(damage))
         out += struct.pack("<I", damage & 0xFFFFFFFF)
+        if absorbed:
+            out += struct.pack("<I", absorbed & 0xFFFFFFFF)
         out += struct.pack("<B", victim_state)
         out += struct.pack("<I", 0)      # attacker state
         out += struct.pack("<I", 0)      # melee spell id
+        if flags & 0x00002000:
+            out += struct.pack("<I", max(0, int(blocked or 0)) & 0xFFFFFFFF)
         await self.send_packet(Opcodes.SMSG_ATTACKERSTATEUPDATE, bytes(out))

@@ -27,6 +27,11 @@ CREATE TABLE IF NOT EXISTS characters(
   level INTEGER NOT NULL DEFAULT 1,
   xp INTEGER NOT NULL DEFAULT 0,
   money INTEGER NOT NULL DEFAULT 0,
+  bonus_talents INTEGER NOT NULL DEFAULT 0,
+  reset_talents_cost INTEGER NOT NULL DEFAULT 0,
+  reset_talents_time INTEGER NOT NULL DEFAULT 0,
+  specs_count INTEGER NOT NULL DEFAULT 1,
+  active_talent_group INTEGER NOT NULL DEFAULT 0,
   zone INTEGER NOT NULL DEFAULT 12,
   map INTEGER NOT NULL DEFAULT 0,
   x REAL NOT NULL DEFAULT -8949.95,
@@ -288,6 +293,37 @@ CREATE TABLE IF NOT EXISTS character_spells(
 );
 CREATE INDEX IF NOT EXISTS idx_character_spells_character ON character_spells(character_guid);
 
+-- Character talents: the highest rank index (0-based) learned in each talent
+-- and talent group (0 = primary, 1 = secondary specialization).
+CREATE TABLE IF NOT EXISTS character_talents(
+  character_guid INTEGER NOT NULL,
+  spec INTEGER NOT NULL DEFAULT 0,
+  talent_id INTEGER NOT NULL,
+  rank INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(character_guid, spec, talent_id)
+);
+
+-- Hunter pet talents.  Pets are session-local summons today, so the pet entry
+-- identifies the persisted talent set for the character's tamed pet.
+CREATE TABLE IF NOT EXISTS character_pet_talents(
+  character_guid INTEGER NOT NULL,
+  pet_entry INTEGER NOT NULL,
+  talent_id INTEGER NOT NULL,
+  rank INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(character_guid, pet_entry, talent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_character_pet_talents_character
+  ON character_pet_talents(character_guid);
+
+-- Per-hunter-pet reset cost/time (the pet itself is still session-local).
+CREATE TABLE IF NOT EXISTS character_pet_state(
+  character_guid INTEGER NOT NULL,
+  pet_entry INTEGER NOT NULL,
+  reset_cost INTEGER NOT NULL DEFAULT 0,
+  reset_time INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(character_guid, pet_entry)
+);
+
 -- Character skill lines (professions, weapon skills, riding).  The value/max
 -- pair uses PLAYER_SKILL_VALUE semantics and slot is the 0-based position in
 -- the client's PLAYER_SKILL_INFO array after the language skills.
@@ -347,14 +383,18 @@ def _schema_subset(sql: str, tables: set[str]) -> str:
         text = statement.strip()
         if not text:
             continue
-        if re.search(r"\bINDEX\b", text[:80], re.I):
-            match = re.search(r"\bON\s+([A-Za-z_][A-Za-z0-9_]*)", text,
+        # SQL comments can contain words such as "index" and would otherwise
+        # be mistaken for an INDEX statement (e.g. the character_talents DDL
+        # comment says "rank index").
+        clean = re.sub(r"--[^\n]*", "", text)
+        if re.search(r"\bINDEX\b", clean[:120], re.I):
+            match = re.search(r"\bON\s+([A-Za-z_][A-Za-z0-9_]*)", clean,
                               re.I)
             name = match.group(1) if match else ""
         else:
             match = re.search(
                 r"\bTABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)",
-                text, re.I)
+                clean, re.I)
             name = match.group(1) if match else ""
         if name.lower() in tables:
             statements.append(text)
@@ -365,7 +405,9 @@ def _schema_subset(sql: str, tables: set[str]) -> str:
 # retained for tests/tools that explicitly create a self-contained database.
 CREATE_CHARACTER_TABLES_SQL = _schema_subset(
     CREATE_CHARACTERS_SQL, {"characters", "character_items",
-                            "character_spells", "character_skills",
+                            "character_spells", "character_talents",
+                            "character_pet_talents", "character_pet_state",
+                            "character_skills",
                             "character_proficiencies", "character_corpses",
                             "character_taxi_nodes", "groups",
                             "group_members"})
@@ -451,6 +493,9 @@ CHARACTER_TABLES = (
     "characters",
     "character_items",
     "character_spells",
+    "character_talents",
+    "character_pet_talents",
+    "character_pet_state",
     "character_skills",
     "character_proficiencies",
     "character_corpses",
@@ -480,6 +525,11 @@ def _migrate_character_columns(con: sqlite3.Connection) -> None:
         "xp": "INTEGER NOT NULL DEFAULT 0",
         "money": "INTEGER NOT NULL DEFAULT 0",
         "death_state": "INTEGER NOT NULL DEFAULT 0",
+        "bonus_talents": "INTEGER NOT NULL DEFAULT 0",
+        "reset_talents_cost": "INTEGER NOT NULL DEFAULT 0",
+        "reset_talents_time": "INTEGER NOT NULL DEFAULT 0",
+        "specs_count": "INTEGER NOT NULL DEFAULT 1",
+        "active_talent_group": "INTEGER NOT NULL DEFAULT 0",
     }
     for name, declaration in additions.items():
         if name not in columns:
@@ -497,6 +547,32 @@ def _migrate_corpse_columns(con: sqlite3.Connection) -> None:
         con.execute(
             "ALTER TABLE character_corpses ADD COLUMN released INTEGER"
             " NOT NULL DEFAULT 0")
+
+
+def _migrate_talent_columns(con: sqlite3.Connection) -> None:
+    """Give pre-dual-spec ``character_talents`` tables their ``spec`` column."""
+    try:
+        columns = {row[1] for row in con.execute(
+            "PRAGMA table_info(character_talents)")}
+    except sqlite3.Error:
+        return
+    if not columns or "spec" in columns:
+        return
+    con.execute(
+        "ALTER TABLE character_talents RENAME TO character_talents_old")
+    con.execute(
+        "CREATE TABLE character_talents("
+        "character_guid INTEGER NOT NULL,"
+        "spec INTEGER NOT NULL DEFAULT 0,"
+        "talent_id INTEGER NOT NULL,"
+        "rank INTEGER NOT NULL DEFAULT 0,"
+        "PRIMARY KEY(character_guid, spec, talent_id))")
+    con.execute(
+        "INSERT OR IGNORE INTO character_talents"
+        "(character_guid, spec, talent_id, rank)"
+        " SELECT character_guid, 0, talent_id, rank"
+        " FROM character_talents_old")
+    con.execute("DROP TABLE character_talents_old")
 
 
 def _migrate_group_columns(con: sqlite3.Connection) -> None:
@@ -518,6 +594,7 @@ def init_character_store(path: str) -> None:
         con.executescript(CREATE_CHARACTER_TABLES_SQL)
         _migrate_character_columns(con)
         _migrate_corpse_columns(con)
+        _migrate_talent_columns(con)
         _migrate_group_columns(con)
         _migrate_start_positions(con)
         con.commit()
@@ -996,8 +1073,9 @@ def delete_character(path: str, account_id: int, guid: int) -> bool:
             from src.world import quests
             quests.delete_character_quests(con, guid)
             for table in ("character_items", "character_spells",
-                          "character_skills", "character_proficiencies",
-                          "character_corpses"):
+                          "character_talents", "character_pet_talents",
+                          "character_pet_state", "character_skills",
+                          "character_proficiencies", "character_corpses"):
                 try:
                     con.execute(
                         f"DELETE FROM {table} WHERE character_guid = ?",
@@ -1909,6 +1987,47 @@ def create_character_items(path: str, character_guid: int, items: List[Tuple[int
         con.close()
 
 
+def can_add_item_to_inventory(path: str, character_guid: int, entry: int,
+                              count: int = 1) -> bool:
+    """Whether :func:`add_item_to_inventory` could store ``count`` items.
+
+    Mirrors the capacity rules of that function without writing anything, so a
+    craft can be rejected before its reagents are consumed.
+    """
+    con = _connect(path)
+    try:
+        template = con.execute(
+            "SELECT stackable FROM item_templates WHERE entry = ?",
+            (entry,),
+        ).fetchone()
+        if template is None:
+            return False
+        stackable = max(1, int(template[0] or 1))
+        remaining = max(1, int(count))
+        rows = con.execute(
+            "SELECT slot, stack_count, item_entry FROM character_items "
+            "WHERE character_guid = ?",
+            (character_guid,),
+        ).fetchall()
+        used = {int(row[0]) for row in rows}
+        if stackable > 1:
+            for slot, stack_count, row_entry in rows:
+                slot = int(slot)
+                if (int(row_entry) != int(entry)
+                        or not (256 <= slot <= 271)):
+                    continue
+                free = stackable - int(stack_count or 1)
+                if free <= 0:
+                    continue
+                remaining -= min(remaining, free)
+                if remaining <= 0:
+                    return True
+        free_slots = sum(1 for slot in range(256, 272) if slot not in used)
+        return (remaining + stackable - 1) // stackable <= free_slots
+    finally:
+        con.close()
+
+
 def add_item_to_inventory(path: str, character_guid: int, entry: int,
                           count: int = 1) -> Optional[List[Dict]]:
     """Store ``count`` of ``entry`` in the character's backpack.
@@ -2280,6 +2399,235 @@ def swap_character_items(path: str, character_guid: int, slot_a: int, slot_b: in
             )
         con.commit()
         return True
+    finally:
+        con.close()
+
+
+def get_character_talents(path: str, character_guid: int,
+                          spec: int = 0) -> Dict[int, int]:
+    """Return ``{talent_id: highest_rank_index}`` for one talent group."""
+    con = _connect(path)
+    try:
+        rows = con.execute(
+            "SELECT talent_id, rank FROM character_talents"
+            " WHERE character_guid = ? AND spec = ?",
+            (int(character_guid), int(spec))).fetchall()
+        return {int(row[0]): int(row[1]) for row in rows}
+    finally:
+        con.close()
+
+
+def get_all_character_talents(path: str,
+                              character_guid: int) -> Dict[int, Dict[int, int]]:
+    """Return ``{spec: {talent_id: rank}}`` for every talent group."""
+    con = _connect(path)
+    try:
+        rows = con.execute(
+            "SELECT spec, talent_id, rank FROM character_talents"
+            " WHERE character_guid = ? ORDER BY spec, talent_id",
+            (int(character_guid),)).fetchall()
+    finally:
+        con.close()
+    groups: Dict[int, Dict[int, int]] = {}
+    for spec, talent_id, rank in rows:
+        groups.setdefault(int(spec), {})[int(talent_id)] = int(rank)
+    return groups
+
+
+def set_character_talent(path: str, character_guid: int, talent_id: int,
+                         rank: int, spec: int = 0) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO character_talents"
+            "(character_guid, spec, talent_id, rank) VALUES(?,?,?,?)",
+            (int(character_guid), int(spec), int(talent_id), int(rank)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def delete_character_talent(path: str, character_guid: int, talent_id: int,
+                            spec: int = 0) -> None:
+    """Drop one invalid talent row (``Player::_LoadTalents`` cleanup)."""
+    con = _connect(path)
+    try:
+        con.execute(
+            "DELETE FROM character_talents WHERE character_guid = ?"
+            " AND spec = ? AND talent_id = ?",
+            (int(character_guid), int(spec), int(talent_id)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def add_bonus_talents(path: str, character_guid: int, amount: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "UPDATE characters SET bonus_talents ="
+            " MAX(0, COALESCE(bonus_talents, 0) + ?) WHERE guid = ?",
+            (int(amount), int(character_guid)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def set_reset_talents(path: str, character_guid: int, cost: int,
+                      when: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "UPDATE characters SET reset_talents_cost = ?,"
+            " reset_talents_time = ? WHERE guid = ?",
+            (int(cost), int(when), int(character_guid)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def clear_character_talents(path: str, character_guid: int,
+                            spec: Optional[int] = None) -> None:
+    con = _connect(path)
+    try:
+        if spec is None:
+            con.execute(
+                "DELETE FROM character_talents WHERE character_guid = ?",
+                (int(character_guid),))
+        else:
+            con.execute(
+                "DELETE FROM character_talents WHERE character_guid = ?"
+                " AND spec = ?", (int(character_guid), int(spec)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def set_specs_count(path: str, character_guid: int, count: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "UPDATE characters SET specs_count = ? WHERE guid = ?",
+            (max(1, min(2, int(count))), int(character_guid)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def set_active_talent_group(path: str, character_guid: int,
+                            group: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "UPDATE characters SET active_talent_group = ? WHERE guid = ?",
+            (int(group), int(character_guid)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def get_character_pet_talents(path: str, character_guid: int,
+                              pet_entry: int) -> Dict[int, int]:
+    """Return ``{talent_id: rank}`` for one hunter pet entry."""
+    con = _connect(path)
+    try:
+        rows = con.execute(
+            "SELECT talent_id, rank FROM character_pet_talents"
+            " WHERE character_guid = ? AND pet_entry = ?",
+            (int(character_guid), int(pet_entry))).fetchall()
+        return {int(row[0]): int(row[1]) for row in rows}
+    finally:
+        con.close()
+
+
+def set_character_pet_talent(path: str, character_guid: int, pet_entry: int,
+                             talent_id: int, rank: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO character_pet_talents"
+            "(character_guid, pet_entry, talent_id, rank) VALUES(?,?,?,?)",
+            (int(character_guid), int(pet_entry), int(talent_id), int(rank)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def clear_character_pet_talents(path: str, character_guid: int,
+                                pet_entry: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "DELETE FROM character_pet_talents WHERE character_guid = ?"
+            " AND pet_entry = ?", (int(character_guid), int(pet_entry)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def delete_character_pet_talent(path: str, character_guid: int,
+                                pet_entry: int, talent_id: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "DELETE FROM character_pet_talents WHERE character_guid = ?"
+            " AND pet_entry = ? AND talent_id = ?",
+            (int(character_guid), int(pet_entry), int(talent_id)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def get_character_pet_state(path: str, character_guid: int,
+                            pet_entry: int):
+    con = _connect(path)
+    try:
+        return con.execute(
+            "SELECT reset_cost, reset_time FROM character_pet_state"
+            " WHERE character_guid = ? AND pet_entry = ?",
+            (int(character_guid), int(pet_entry))).fetchone()
+    finally:
+        con.close()
+
+
+def set_character_pet_reset(path: str, character_guid: int, pet_entry: int,
+                            cost: int, when: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "INSERT INTO character_pet_state"
+            "(character_guid, pet_entry, reset_cost, reset_time)"
+            " VALUES(?,?,?,?) ON CONFLICT(character_guid, pet_entry)"
+            " DO UPDATE SET reset_cost = excluded.reset_cost,"
+            " reset_time = excluded.reset_time",
+            (int(character_guid), int(pet_entry), int(cost), int(when)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def clear_character_pet_state(path: str, character_guid: int,
+                              pet_entry: int) -> None:
+    con = _connect(path)
+    try:
+        con.execute(
+            "DELETE FROM character_pet_state WHERE character_guid = ?"
+            " AND pet_entry = ?", (int(character_guid), int(pet_entry)))
+        con.commit()
+    finally:
+        con.close()
+
+
+def forget_character_spell(path: str, character_guid: int,
+                           spell: int) -> None:
+    """Remove one learned spell from the spellbook."""
+    con = _connect(path)
+    try:
+        con.execute(
+            "DELETE FROM character_spells"
+            " WHERE character_guid = ? AND spell = ?",
+            (int(character_guid), int(spell)))
+        con.commit()
     finally:
         con.close()
 

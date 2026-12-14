@@ -44,6 +44,10 @@ TRAINER_FAIL_NOT_ENOUGH_SKILL = 2
 
 # Gossip option type that opens the trainer list.
 GOSSIP_OPTION_TRAINER = 5
+# Gossip option type that starts the talent-reset confirmation.
+GOSSIP_OPTION_UNLEARNTALENTS = 16
+# Gossip option type that starts the pet talent-reset confirmation.
+GOSSIP_OPTION_UNLEARNPETSKILLS = 17
 
 TRAINER_INTERACT_DISTANCE = 15.0
 
@@ -350,6 +354,22 @@ def is_trainer_of(path: str, spawn: Mapping, char: Mapping,
     return False
 
 
+def can_reset_talents(path: str, spawn: Mapping, char: Mapping) -> bool:
+    """CMaNGOS ``Creature::CanTrainAndResetTalentsOf``.
+
+    Only a level-10+ character standing at their own class trainer may respec.
+    """
+    if not int(spawn["npc_flags"] or 0) & NPC_FLAG_TRAINER:
+        return False
+    if int(char.get("level", 1) or 1) < 10:
+        return False
+    trainer_type = int(spawn["trainer_type"] if "trainer_type" in spawn.keys()
+                       else 0)
+    return (trainer_type == TRAINER_TYPE_CLASS
+            and int(char.get("class", 0) or 0)
+            == int(spawn["trainer_class"] or 0))
+
+
 def can_offer_trainer(path: str, spawn: Mapping, char: Mapping,
                       known_spells: Iterable[int]) -> bool:
     """Whether the gossip "Train me." option should be visible."""
@@ -501,6 +521,11 @@ def build_learned_spell(spell_id: int) -> bytes:
 def build_superceded_spell(old_spell: int, new_spell: int) -> bytes:
     """``SMSG_SUPERCEDED_SPELL``: old rank replaced by the new rank."""
     return struct.pack("<II", int(old_spell), int(new_spell))
+
+
+def build_removed_spell(spell_id: int) -> bytes:
+    """``SMSG_REMOVED_SPELL``: uint32 spell id."""
+    return struct.pack("<I", int(spell_id))
 
 
 def build_play_spell_visual(guid: int, visual_id: int) -> bytes:

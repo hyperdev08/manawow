@@ -65,31 +65,83 @@ SPELL_EFFECT_INSTAKILL = 1
 SPELL_EFFECT_SCHOOL_DAMAGE = 2
 SPELL_EFFECT_DUMMY = 3
 SPELL_EFFECT_APPLY_AURA = 6
+SPELL_EFFECT_POWER_DRAIN = 8
 SPELL_EFFECT_HEALTH_LEECH = 9
 SPELL_EFFECT_HEAL = 10
 SPELL_EFFECT_WEAPON_DAMAGE_NOSCHOOL = 17
+SPELL_EFFECT_QUEST_COMPLETE = 16
+SPELL_EFFECT_CREATE_ITEM = 24
 SPELL_EFFECT_PERSISTENT_AREA_AURA = 27
 SPELL_EFFECT_SUMMON = 28
 SPELL_EFFECT_ENERGIZE = 30
 SPELL_EFFECT_WEAPON_PERCENT_DAMAGE = 31
+SPELL_EFFECT_TRIGGER_MISSILE = 32
+SPELL_EFFECT_APPLY_AREA_AURA_PARTY = 35
 SPELL_EFFECT_DISPEL = 38
+SPELL_EFFECT_JUMP_DEST = 42
+SPELL_EFFECT_SPAWN = 46
+SPELL_EFFECT_TRADE_SKILL = 47
+SPELL_EFFECT_TRANSMITTED_OBJECT = 50
+SPELL_EFFECT_POWER_BURN = 62
 SPELL_EFFECT_TELEPORT_UNITS = 5
 SPELL_EFFECT_RESURRECT_OLD = 18
 SPELL_EFFECT_ENCHANT_ITEM = 53
 SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY = 54
+SPELL_EFFECT_LEARN_SPELL = 36
+SPELL_EFFECT_SKILL_STEP = 44
+SPELL_EFFECT_PROFICIENCY = 60
 SPELL_EFFECT_SUMMON_PET = 56
 SPELL_EFFECT_WEAPON_DAMAGE = 58
 SPELL_EFFECT_THREAT = 63
 SPELL_EFFECT_TRIGGER_SPELL = 64
+SPELL_EFFECT_APPLY_AREA_AURA_RAID = 65
+SPELL_EFFECT_ACTIVATE_OBJECT = 86
+SPELL_EFFECT_GAMEOBJECT_DAMAGE = 87
+SPELL_EFFECT_KILL_CREDIT = 90
+SPELL_EFFECT_CHARGE = 96
+SPELL_EFFECT_INEBRIATE = 100
+SPELL_EFFECT_DISPEL_MECHANIC = 108
+SPELL_EFFECT_FORCE_CAST = 140
+SPELL_EFFECT_FORCE_CAST_WITH_VALUE = 141
+SPELL_EFFECT_FORCE_CAST_2 = 160
+SPELL_EFFECT_TALENT_SPEC_COUNT = 161
+SPELL_EFFECT_TALENT_SPEC_SELECT = 162
 SPELL_EFFECT_INTERRUPT_CAST = 68
+SPELL_EFFECT_APPLY_GLYPH = 74
 SPELL_EFFECT_SUMMON_OBJECT_WILD = 76
+SPELL_EFFECT_SEND_EVENT = 61
 # Opening, Herb Gathering, Mining, Pick Lock: unlock and use a game object.
 SPELL_EFFECT_OPEN_LOCK = 33
 SPELL_EFFECT_ATTACK = 78
 SPELL_EFFECT_ADD_COMBO_POINTS = 80
 SPELL_EFFECT_LEAP = 29
+SPELL_EFFECT_JUMP = 41
+SPELL_EFFECT_ADD_HONOR = 45
+SPELL_EFFECT_LEARN_PET_SPELL = 57
+SPELL_EFFECT_SANCTUARY = 79
+SPELL_EFFECT_REPUTATION = 103
+SPELL_EFFECT_UNLEARN_SPECIALIZATION = 133
+SPELL_EFFECT_CREATE_TAMED_PET = 153
+SPELL_EFFECT_PULL_TOWARDS = 124
+SPELL_EFFECT_ENERGIZE_PCT = 137
 SPELL_EFFECT_KNOCK_BACK = 98
+SPELL_EFFECT_TELEPORT_UNITS_FACE_CASTER = 43
+SPELL_EFFECT_TELEPORT_UNITS_SET_FACING = 95
 SPELL_EFFECT_SUMMON_OBJECT_SLOT1 = 104
+SPELL_EFFECT_SUMMON_OBJECT_SLOT2 = 105
+SPELL_EFFECT_SUMMON_OBJECT_SLOT3 = 106
+SPELL_EFFECT_SUMMON_OBJECT_SLOT4 = 107
+SPELL_EFFECT_SKILL = 118
+SPELL_EFFECT_APPLY_AREA_AURA_PET = 119
+SPELL_EFFECT_APPLY_AREA_AURA_FRIEND = 128
+SPELL_EFFECT_APPLY_AREA_AURA_ENEMY = 129
+SPELL_EFFECT_HEAL_PCT = 136
+SPELL_EFFECT_TRIGGER_SPELL_WITH_VALUE = 142
+SPELL_EFFECT_APPLY_AREA_AURA_OWNER = 143
+SPELL_EFFECT_TRIGGER_MISSILE_SPELL_WITH_VALUE = 148
+SPELL_EFFECT_CREATE_ITEM_2 = 157
+SPELL_EFFECT_KILL_CREDIT_2 = 134
+SPELL_EFFECT_TRIGGER_SPELL_2 = 151
 SPELL_EFFECT_ATTACK_ME = 114
 SPELL_EFFECT_RESURRECT = 113
 SPELL_EFFECT_MODIFY_THREAT_PERCENT = 125
@@ -107,6 +159,12 @@ SPELL_AURA_MOD_FEAR = 7
 SPELL_AURA_PERIODIC_DAMAGE = 3
 SPELL_AURA_DUMMY = 4
 SPELL_AURA_PERIODIC_HEAL = 8
+SPELL_AURA_MOD_TAUNT = 11
+SPELL_AURA_MOD_STEALTH = 16
+SPELL_AURA_MOD_DETECT = 17
+SPELL_AURA_MOD_INVISIBILITY = 18
+SPELL_AURA_MOD_INVISIBILITY_DETECT = 19
+SPELL_AURA_OBS_MOD_HEALTH = 20
 SPELL_AURA_MOD_ATTACKSPEED = 9
 SPELL_AURA_MOD_STUN = 12
 SPELL_AURA_MOD_DAMAGE_DONE = 13
@@ -121,7 +179,20 @@ SPELL_AURA_MOD_SILENCE = 27
 SPELL_AURA_REFLECT_SPELLS = 28
 SPELL_AURA_MOD_STAT = 29
 SPELL_AURA_MOD_INCREASE_SPEED = 31
+SPELL_AURA_MOD_INCREASE_MOUNTED_SPEED = 32
 SPELL_AURA_MOD_DECREASE_SPEED = 33
+SPELL_AURA_PROC_TRIGGER_SPELL = 42
+SPELL_AURA_PROC_TRIGGER_DAMAGE = 43
+SPELL_AURA_MOD_DISARM = 67
+SPELL_AURA_MOUNTED = 78
+SPELL_AURA_ADD_TARGET_TRIGGER = 109
+SPELL_AURA_FORCE_REACTION = 139
+SPELL_AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED = 207
+SPELL_AURA_ADD_FLAT_MODIFIER = 107
+SPELL_AURA_ADD_PCT_MODIFIER = 108
+SPELL_AURA_MOD_PET_TALENT_POINTS = 145
+SPELL_AURA_MOD_RATING = 189
+SPELL_AURA_MELEE_SLOW = 193
 SPELL_AURA_MOD_INCREASE_HEALTH = 34
 SPELL_AURA_MOD_INCREASE_ENERGY = 35
 SPELL_AURA_EFFECT_IMMUNITY = 37
@@ -146,6 +217,15 @@ SPELL_AURA_MOD_DAMAGE_PERCENT_DONE = 79
 SPELL_AURA_MOD_PERCENT_STAT = 80
 SPELL_AURA_MOD_DAMAGE_PERCENT_TAKEN = 87
 SPELL_AURA_MOD_HEALTH_REGEN_PERCENT = 88
+SPELL_AURA_PERIODIC_DAMAGE_PERCENT = 89
+SPELL_AURA_MOD_REGEN = 84
+SPELL_AURA_MOD_POWER_REGEN = 85
+SPELL_AURA_MOD_HEALTH_REGEN_IN_COMBAT = 161
+SPELL_AURA_MOD_SCALE = 61
+SPELL_AURA_MOD_BASE_RESISTANCE_PCT = 142
+SPELL_AURA_MOD_SHIELD_BLOCKVALUE = 158
+SPELL_AURA_MOD_SKILL = 30
+SPELL_AURA_PERIODIC_DUMMY = 226
 SPELL_AURA_MOD_ATTACK_POWER = 99
 SPELL_AURA_MOD_RESISTANCE_PCT = 101
 SPELL_AURA_MOD_HEALING = 115
@@ -164,6 +244,27 @@ SPELL_AURA_MOD_RANGED_ATTACK_POWER_PCT = 167
 SPELL_AURA_HASTE_SPELLS = 216
 SPELL_AURA_MECHANIC_DURATION_MOD = 232
 SPELL_AURA_MOD_MECHANIC_DAMAGE_TAKEN_PERCENT = 255
+SPELL_AURA_ABILITY_PERIODIC_CRIT = 286
+SPELL_ATTR_EX5_NO_PARTIAL_RESISTS = 0x00800000
+
+# ``SpellModOp`` (SpellDefines.h).  Aura 107/108 stores one of these in its
+# MiscValue and the affected spell-family mask in EffectSpellClassMask.
+SPELLMOD_DAMAGE = 0
+SPELLMOD_DURATION = 1
+SPELLMOD_THREAT = 2
+SPELLMOD_EFFECT1 = 3
+SPELLMOD_RANGE = 5
+SPELLMOD_RADIUS = 6
+SPELLMOD_CRITICAL_CHANCE = 7
+SPELLMOD_ALL_EFFECTS = 8
+SPELLMOD_CASTING_TIME = 10
+SPELLMOD_COOLDOWN = 11
+SPELLMOD_EFFECT2 = 12
+SPELLMOD_IGNORE_ARMOR = 13
+SPELLMOD_COST = 14
+SPELLMOD_EFFECT3 = 23
+SPELLMOD_GLOBAL_COOLDOWN = 21
+SPELLMOD_DAMAGE_MULTIPLIER = 20
 # 3.3.5 Death and Decay uses this periodic dummy aura for its ground ticks.
 SPELL_AURA_PERIODIC_DUMMY = 226
 SPELL_AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE = 227
@@ -236,6 +337,12 @@ RESISTANCE_AURA_SCHOOLS = (
     (2, "holy"), (4, "fire"), (8, "nature"), (16, "frost"),
     (32, "shadow"), (64, "arcane"),
 )
+
+
+def school_mask(school: int) -> int:
+    """Convert ``Spell.dbc`` school enum (0..6) to ``SpellSchoolMask``."""
+    value = int(school or 0)
+    return (1 << value) if 0 <= value <= 6 else value
 
 # ``EffectImplicitTarget`` values used by area selection (3.3.5a).
 TARGET_UNIT_CASTER = 1
@@ -518,6 +625,16 @@ class SpellTemplate:
         self.caster_aura_spell = int(_row_get(row, "caster_aura_spell", 0))
         self.target_aura_spell = int(_row_get(row, "target_aura_spell", 0))
         self.requires_spell_focus = int(_row_get(row, "requires_spell_focus", 0))
+        # Tool requirements: ``TotemCategory`` (crafting hammer, mining pick,
+        # skinning knife, ...) and literal totem items consumed by shaman spells.
+        self.totem_category = (
+            int(_row_get(row, "totem_category1", 0)),
+            int(_row_get(row, "totem_category2", 0)),
+        )
+        self.totem_items = (
+            int(_row_get(row, "totem1", 0)),
+            int(_row_get(row, "totem2", 0)),
+        )
         self.facing_caster_flags = int(_row_get(row, "facing_caster_flags", 0))
         self.mana_per_second = int(_row_get(row, "mana_per_second", 0))
         self.mana_per_second_per_level = int(
@@ -527,6 +644,11 @@ class SpellTemplate:
             _row_get(row, "channel_interrupt_flags", 0))
         self.dmg_class = int(_row_get(row, "dmg_class", 0))
         self.spell_family = int(_row_get(row, "spell_family_name", 0))
+        self.spell_family_flags = (
+            int(_row_get(row, "spell_family_flags", 0)),
+            int(_row_get(row, "spell_family_flags2", 0)),
+            0,
+        )
         self.spell_visual = int(_row_get(row, "spell_visual", 0))
         # Weapon/armour proficiency spells (SMSG_SET_PROFICIENCY).
         self.equipped_item_class = int(_row_get(row, "equipped_item_class", 0))
@@ -535,6 +657,14 @@ class SpellTemplate:
         # ``RuneCostID`` points into ``SpellRuneCost.dbc``.  It is only set for
         # death knight abilities (and a few NPC spells that reuse the field).
         self.rune_cost_id = int(_row_get(row, "rune_cost_id", 0))
+        # Reagent requirements, checked at cast start and consumed when the cast
+        # finishes (``Spell::CheckCast`` / ``Spell::TakeReagents``).
+        self.reagents = []
+        for i in range(1, 9):
+            reagent = int(_row_get(row, f"reagent{i}", 0))
+            count = int(_row_get(row, f"reagent_count{i}", 0))
+            if reagent:
+                self.reagents.append((reagent, max(1, count)))
         # Effects
         self.effects = []
         for i in (1, 2, 3):
@@ -551,10 +681,15 @@ class SpellTemplate:
             amplitude = int(_row_get(row, f"effect_amplitude{i}", 0))
             trigger_spell = int(_row_get(row, f"effect_trigger_spell{i}", 0))
             chain_targets = int(_row_get(row, f"effect_chain_target{i}", 0))
+            multiple_value = float(
+                _row_get(row, f"effect_multiple_value{i}", 0.0) or 0.0)
             item_type = int(_row_get(row, f"effect_item_type{i}", 0))
             points_per_combo = float(_row_get(row, f"effect_points_per_combo_point{i}", 0.0))
             points_per_level = float(_row_get(row, f"effect_real_points_per_level{i}", 0.0))
             bonus_coefficient = float(_row_get(row, f"effect_bonus_coefficient{i}", 0.0))
+            class_mask = tuple(
+                int(_row_get(row, f"effect_spell_class_mask{i}_{j}", 0))
+                for j in (1, 2, 3))
             self.effects.append({
                 "effect": effect_type,
                 "base_points": base_points,
@@ -569,6 +704,8 @@ class SpellTemplate:
                 "amplitude": amplitude,
                 "trigger_spell": trigger_spell,
                 "chain_targets": chain_targets,
+                "multiple_value": multiple_value,
+                "class_mask": class_mask,
                 "item_type": item_type,
                 "points_per_combo": points_per_combo,
                 "points_per_level": points_per_level,
@@ -656,6 +793,49 @@ class SpellTemplate:
 
     def is_passive(self) -> bool:
         return bool(self.attributes & SPELL_ATTR_PASSIVE)
+
+    def is_bleed(self) -> bool:
+        """Bleeds bypass armor mitigation even when their school is physical."""
+        if int(self.mechanic or 0) == MECHANIC_BLEED:
+            return True
+        return any(int(effect.get("mechanic") or 0) == MECHANIC_BLEED
+                   for effect in self.effects)
+
+    def is_binary(self) -> bool:
+        """Approximate CMaNGOS ``IsBinarySpell`` for 3.3.5 spells."""
+        damage_effects = {
+            SPELL_EFFECT_SCHOOL_DAMAGE,
+            SPELL_EFFECT_HEALTH_LEECH,
+            SPELL_EFFECT_WEAPON_DAMAGE,
+            SPELL_EFFECT_WEAPON_DAMAGE_NOSCHOOL,
+            SPELL_EFFECT_NORMALIZED_WEAPON_DMG,
+            SPELL_EFFECT_WEAPON_PERCENT_DAMAGE,
+        }
+        valid = aura = nondmg = 0
+        effects = list(self.effects)
+        for index, effect in enumerate(effects):
+            etype = int(effect.get("effect") or 0)
+            if not etype:
+                continue
+            if etype in (SPELL_EFFECT_DUMMY, SPELL_EFFECT_TRIGGER_SPELL, 77):
+                continue
+            bit = 1 << index
+            valid |= bit
+            if int(effect.get("apply_aura") or 0):
+                aura |= bit
+            if etype not in damage_effects:
+                nondmg |= bit
+        if not valid:
+            return False
+        if nondmg == valid or aura == valid:
+            return True
+        damage = valid & ~nondmg
+        dot = damage & aura
+        if damage == dot:
+            return True
+        # A direct damage component can always be partially resisted, even if
+        # the same spell also applies a control aura (Frostbolt-like spells).
+        return False
 
     def uses_ranged_slot(self) -> bool:
         return bool(self.attributes & SPELL_ATTR_USES_RANGED_SLOT)
@@ -790,6 +970,23 @@ class SpellTemplate:
             176: 70.0,
         }
         return float(ranges.get(self.range_index, 5.0))
+
+    def get_min_range(self) -> float:
+        """Return the spell's minimum range in yards (SpellRange.dbc)."""
+        ranges = {
+            1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0,
+            8: 10.0, 9: 10.0, 10: 10.0, 11: 0.0, 12: 0.0, 13: 0.0,
+            14: 0.0, 34: 0.0, 35: 0.0, 36: 0.0, 37: 0.0, 38: 10.0,
+            54: 5.0, 74: 0.0, 94: 8.0, 95: 8.0, 96: 0.0, 114: 0.0,
+            134: 0.0, 135: 0.0, 136: 30.0, 137: 0.0, 139: 5.0,
+            140: 0.0, 141: 0.0, 150: 8.0, 151: 5.0, 152: 0.0,
+            153: 0.0, 154: 10.0, 155: 0.0, 156: 30.0, 157: 0.0,
+            159: 0.0, 160: 0.0, 161: 0.0, 162: 0.0, 163: 8.0,
+            164: 10.0, 167: 40.0, 169: 0.0, 170: 0.0, 172: 0.0,
+            173: 5.0, 174: 0.0, 176: 0.0, 180: 5.0, 181: 0.0,
+            184: 5.0, 187: 0.0,
+        }
+        return float(ranges.get(self.range_index, 0.0))
 
     def get_casting_time_ms(self) -> int:
         """Return the cast time in milliseconds (SpellCastTimes.dbc)."""
@@ -1225,6 +1422,143 @@ def _creature_spells_cached(path: str, entry: int) -> Tuple[int, ...]:
     return tuple(spells)
 
 
+@lru_cache(maxsize=2048)
+def _spell_target_position_cached(path: str, spell_id: int):
+    con = sqlite3.connect(path)
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute(
+            "SELECT target_map, target_position_x, target_position_y,"
+            " target_position_z, target_orientation"
+            " FROM spell_target_position WHERE id = ?", (int(spell_id),)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        con.close()
+    return row
+
+
+def get_spell_target_position(path: str, spell_id: int) -> Optional[dict]:
+    """Destination of a teleport spell (``spell_target_position``)."""
+    row = _spell_target_position_cached(path, int(spell_id))
+    if row is None:
+        return None
+    return {
+        "map": int(row["target_map"]),
+        "x": float(row["target_position_x"]),
+        "y": float(row["target_position_y"]),
+        "z": float(row["target_position_z"]),
+        "o": float(row["target_orientation"]),
+    }
+
+
+@lru_cache(maxsize=1024)
+def _glyph_properties_cached(path: str, glyph_id: int):
+    con = sqlite3.connect(path)
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute(
+            "SELECT id, spell_id, slot_flags, icon_id"
+            " FROM glyph_properties WHERE id = ?", (int(glyph_id),)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        con.close()
+    return row
+
+
+def get_glyph_properties(path: str, glyph_id: int) -> Optional[dict]:
+    """Return GlyphProperties.dbc data for an effect-74 glyph id."""
+    row = _glyph_properties_cached(path, int(glyph_id))
+    if row is None:
+        return None
+    return {
+        "id": int(row["id"]),
+        "spell_id": int(row["spell_id"]),
+        "slot_flags": int(row["slot_flags"]),
+        "icon_id": int(row["icon_id"]),
+    }
+
+
+@lru_cache(maxsize=4096)
+def _skill_line_ability_cached(path: str, spell_id: int):
+    con = sqlite3.connect(path)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT spell_id, skill_line, race_mask, class_mask, min_rank,"
+            " trivial_high, trivial_low FROM skill_line_ability"
+            " WHERE spell_id = ?", (int(spell_id),)
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    return tuple(rows)
+
+
+def get_skill_line_ability(path: str, spell_id: int) -> List[dict]:
+    """Profession SkillLineAbility rows for a recipe spell."""
+    return [dict(row) for row in _skill_line_ability_cached(path, int(spell_id))]
+
+
+@lru_cache(maxsize=1024)
+def _totem_categories_cached(path: str):
+    con = sqlite3.connect(path)
+    try:
+        rows = con.execute(
+            "SELECT id, category_type, category_mask FROM totem_categories"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    finally:
+        con.close()
+    return {int(row[0]): (int(row[1]), int(row[2])) for row in rows}
+
+
+@lru_cache(maxsize=4096)
+def _item_tool_fields_cached(path: str, entry: int) -> tuple:
+    con = sqlite3.connect(path)
+    try:
+        row = con.execute(
+            "SELECT totem_category, stackable FROM item_templates"
+            " WHERE entry = ?", (int(entry),)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    finally:
+        con.close()
+    if row is None:
+        return (0, 1)
+    return (int(row[0] or 0), max(1, int(row[1] or 1)))
+
+
+def item_tool_fields(path: str, entry: int) -> tuple:
+    """``(totem_category, max_stack)`` for an item template."""
+    return _item_tool_fields_cached(path, int(entry))
+
+
+def totem_category_compatible(item_category: int, required_category: int,
+                              path: str) -> bool:
+    """``IsTotemCategoryCompatiableWith`` for crafted-tool requirements."""
+    if not required_category:
+        return True
+    if not item_category:
+        return False
+    categories = _totem_categories_cached(path)
+    item = categories.get(int(item_category))
+    required = categories.get(int(required_category))
+    if item is None or required is None:
+        return int(item_category) == int(required_category)
+    item_type, item_mask = item
+    required_type, required_mask = required
+    if item_type != required_type:
+        return False
+    return (item_mask & required_mask) == required_mask
+
+
 def get_creature_spells(path: str, entry: int) -> List[int]:
     """Fetch the spell IDs a creature can cast.
 
@@ -1394,6 +1728,10 @@ def clear_caches() -> None:
                    _creature_cooldowns_cached,
                    _creature_spell_list_entry_cached,
                    _creature_spell_targeting_cached,
+                   _spell_target_position_cached,
+                   _glyph_properties_cached,
+                   _skill_line_ability_cached,
+                   _totem_categories_cached, _item_tool_fields_cached,
                    get_creature_base_mana, get_rune_cost):
         cached.cache_clear()
 

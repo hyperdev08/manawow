@@ -1060,6 +1060,10 @@ async def rune_and_creature_ai_checks(temp_dir: str, world_db: str) -> None:
     ai["gcd_until"] = 0.0
     by_id[20792]["next_ready"] = 0.0
 
+    # Keep the scripted Frostbolt deterministic: real combat rolls a 4% spell
+    # miss against an equal-level target.
+    dummy._creature_spell_miss_chance = lambda *_args: 0.0
+
     async def creature_cast_check():
         await realmsocket.WorldSocket._creature_spell_list_tick(
             dummy, 7, spawn, ai, 100.0, False)
@@ -1317,12 +1321,16 @@ async def rune_and_creature_ai_checks(temp_dir: str, world_db: str) -> None:
                   "summon stores its owner in UNIT_FIELD_SUMMONEDBY")
         assert_eq(values[F.UNIT_FIELD_FLAGS], 0x00000008,
                   "summon is player-controlled")
-        assert sent and sent[-1][0] in (
+        create_packets = [packet for packet in sent if packet[0] in (
             int(Opcodes.SMSG_UPDATE_OBJECT),
-            int(Opcodes.SMSG_COMPRESSED_UPDATE_OBJECT)), \
-            "summon sends a create object"
-        assert peer_sent and peer_sent[-1][0] == sent[-1][0], \
+            int(Opcodes.SMSG_COMPRESSED_UPDATE_OBJECT))]
+        assert create_packets, "summon sends a create object"
+        assert peer_sent and peer_sent[-1][0] == create_packets[-1][0], \
             "summon create block is relayed to peers"
+        assert any(packet[0] == int(Opcodes.SMSG_PET_SPELLS)
+                   for packet in sent), "summon sends the pet action bar"
+        assert any(packet[0] == int(Opcodes.SMSG_TALENTS_INFO)
+                   for packet in sent), "summon sends pet talent info"
 
         # Assist: the pet attacks the owner's current target.
         pet._combat_state.update({
@@ -1595,6 +1603,7 @@ async def worldserver_flow(host: str, port: int, session_key: bytes, realm_id: i
             None,  # the (possibly compressed) update object
             Opcodes.SMSG_CLIENT_CONTROL_UPDATE,
             Opcodes.SMSG_TIME_SYNC_REQ,
+            Opcodes.SMSG_TALENTS_INFO,
         ]
         update_payload = None
         update_compressed = False
@@ -1609,6 +1618,16 @@ async def worldserver_flow(host: str, port: int, session_key: bytes, realm_id: i
                 continue
             assert_eq(opcode, int(expected), f"login packet #{index} opcode")
 
+            if expected == Opcodes.SMSG_TALENTS_INFO:
+                assert_eq(payload[0], 0, "talent info kind")
+                assert_eq(struct.unpack_from("<I", payload, 1)[0], 0,
+                          "level-1 talent points")
+                assert_eq(payload[5], 1, "talent group count")
+                assert_eq(payload[6], 0, "active talent group")
+                assert_eq(payload[7], 0, "learned talent count")
+                assert_eq(payload[8], 6, "glyph slot count")
+                assert_eq(len(payload), 21, "talent info length")
+                continue
             if expected == Opcodes.SMSG_CLIENT_CONTROL_UPDATE:
                 control_guid, control_pos = read_packed_guid(payload, 0)
                 assert_eq(control_guid, guid, "client control update guid")
@@ -2402,6 +2421,7 @@ LOGIN_BURST_OPCODES = [
     None,  # the (possibly compressed) create-object update
     Opcodes.SMSG_CLIENT_CONTROL_UPDATE,
     Opcodes.SMSG_TIME_SYNC_REQ,
+    Opcodes.SMSG_TALENTS_INFO,
 ]
 
 

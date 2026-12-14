@@ -221,6 +221,8 @@ class CreaturesMixin:
         if new_health <= 0:
             await self._on_creature_killed(guid)
             return True
+        if hasattr(self, "_creature_spell_pushback"):
+            self._creature_spell_pushback(int(low_guid))
         await self._send_creature_fields(low_guid, {
             F.UNIT_FIELD_HEALTH: new_health,
             F.UNIT_FIELD_MAXHEALTH: max_health,
@@ -654,31 +656,52 @@ class CreaturesMixin:
                     creature_level)
                 hit_info = 0
                 victim_state = 1
+                blocked_amount = 0
                 if outcome == "block":
                     blocked = max(
                         int(self.character.get("block_value", 0) or 0),
                         int(damage * 0.3))
-                    damage = max(1, damage - blocked)
+                    blocked_amount = min(damage, blocked)
+                    damage = max(0, damage - blocked_amount)
                     hit_info |= 0x00002000      # HITINFO_BLOCK
+                    # ``VictimState`` keeps a 1-based minimum in the packet.
                     victim_state = 5           # VICTIMSTATE_BLOCKS
                 elif outcome == "crushing":
                     damage = int(damage * 1.5)
                     hit_info |= 0x00020000      # HITINFO_CRUSHING
                 elif outcome == "crit":
                     damage *= 2
+                    resilience = float(self.character.get(
+                        "resilience_pct", 0.0) or 0.0)
+                    if resilience:
+                        damage *= 1.0 - min(0.33, resilience * 0.022)
                 if hasattr(self, "_apply_damage_modifiers"):
                     damage = self._apply_damage_modifiers(
                         "player", self.player_guid, 1, damage)
+                absorbed = 0
+                if hasattr(self, "_absorb_damage"):
+                    absorbed, depleted = self._absorb_damage(
+                        "player", self.player_guid, 1, damage)
+                    for aura in depleted:
+                        if hasattr(self, "_send_aura_update"):
+                            await self._send_aura_update(
+                                "player", self.player_guid, aura,
+                                remove=True)
+                    damage = max(0, damage - absorbed)
                 await self._send_attacker_state_update(
                     self._creature_object_guid(int(low_guid), int(spawn["entry"])),
                     self.player_guid, damage,
                     is_crit=(outcome == "crit"),
                     victim_state=victim_state, hit_info=hit_info,
+                    absorbed=absorbed, blocked=blocked_amount,
                 )
                 # Creature auto-attacks are normal-school melee, the only
                 # damage source that fills a warrior's rage bar.
-                await self._damage_player(damage, str(spawn["name"]),
-                                          physical=True)
+                if damage > 0:
+                    await self._damage_player(
+                        damage, str(spawn["name"]), physical=True,
+                        attacker_guid=self._creature_object_guid(
+                            int(low_guid), int(spawn["entry"])))
                 if hasattr(self, "_break_cc_on_damage"):
                     await self._break_cc_on_damage(
                         "player", self.player_guid, 0)
@@ -986,4 +1009,10 @@ class CreaturesMixin:
             delay = max(800, int(spawn["melee_attack_speed"] or 2000)) / 1000.0
             low += attack_power / 14.0 * delay
             high += attack_power / 14.0 * delay
-        return random.uniform(low, high)
+        damage = random.uniform(low, high)
+        if hasattr(self, "_creature_damage_done_modifier"):
+            low_guid = int(spawn["guid"]) if "guid" in spawn.keys() else 0
+            if low_guid:
+                damage = self._creature_damage_done_modifier(
+                    low_guid, 1, damage)
+        return max(1.0, float(damage))

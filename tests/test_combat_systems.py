@@ -17,6 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from src.protocol.opcodes import Opcodes
+from src.world import combat_ratings as CR
 from src.world import creature, databases, spells
 from src.world import los
 from src.world.realmsocket import WorldSocket
@@ -190,7 +191,8 @@ class FakeUnit(AurasMixin, SpellsMixin, StatsMixin, CombatMixin,
             return int(self.character.get("health", 0))
         return self._creature_health(guid)
 
-    async def _damage_player(self, damage, source, physical=False):
+    async def _damage_player(self, damage, source, physical=False,
+                             attacker_guid=0):
         amount = max(1, int(damage))
         self.character["health"] = max(0, int(self.character["health"]) - amount)
 
@@ -500,6 +502,11 @@ async def test_line_of_sight_geometry_and_optional_db_blockers():
 @_async_test
 async def test_melee_and_spell_facing_checks():
     session = FakeUnit()
+    # Facing is independent of equipment.  Seed the weapon cache with the
+    # bare-hand fallback so this test never depends on whether the local
+    # database is the combined CI layout or the normal split world/character
+    # pair (which has no character_items table in data/world.db).
+    session._weapon_stats_cache = {15: None, 16: None, 17: None}
     target = session.add_creature(20, -5.0)
     session.character["o"] = 0.0
     await session.handle_attack_swing(struct.pack("<Q", target))
@@ -866,3 +873,361 @@ async def test_regenerate_ignores_a_session_logged_out_mid_tick():
 
     # The guarded method returns before touching any other session state.
     await StatsMixin._regenerate(LoggedOut(), time.monotonic())
+
+def _attacker_state_flags(session):
+    packets = [payload for opcode, payload in session.sent
+               if opcode == int(Opcodes.SMSG_ATTACKERSTATEUPDATE)]
+    assert packets
+    return struct.unpack_from("<I", packets[-1], 0)[0]
+
+
+@_async_test
+async def test_physical_immune_melee_does_not_crash():
+    session = FakeUnit()
+    target = session.add_creature(11, x=1.0, level=20)
+    spawn = session._spawns[11]
+    immunity = spells.get_spell_template(WORLD_DB, 1022)
+    await session._apply_aura_from_effect(
+        immunity, immunity.effects[0], 0, session.player_guid, target,
+        20, target_kind="creature")
+    session._roll_melee = lambda table: "hit"
+    session._roll_weapon_procs = mock.AsyncMock()
+    before = spawn["current_health"]
+
+    await session._player_melee_attack(
+        {"min": 100.0, "max": 100.0, "delay": 2.0}, target, spawn)
+
+    assert spawn["current_health"] == before
+    flags = _attacker_state_flags(session)
+    assert flags & 0x00000010          # HITINFO_MISS
+
+
+@_async_test
+async def test_melee_and_ranged_apply_damage_done_bonus():
+    session = FakeUnit()
+    target = session.add_creature(11, x=1.0)
+    spawn = session._spawns[11]
+    seen = []
+
+    def damage_done(school, damage):
+        output = int(damage) * 2
+        seen.append((int(school), int(damage), output))
+        return output
+
+    session._apply_damage_done = damage_done
+    session._roll_melee = lambda table: "hit"
+    session._roll_weapon_procs = mock.AsyncMock()
+    session._has_line_of_sight = mock.AsyncMock(return_value=True)
+
+    before = spawn["current_health"]
+    await session._player_melee_attack(
+        {"min": 100.0, "max": 100.0, "delay": 2.0}, target, spawn)
+    assert seen and seen[-1][0] == 1
+    assert before - spawn["current_health"] == seen[-1][2]
+
+    spawn["current_health"] = 500
+    spawn["x"] = 10.0
+    session._player_ranged_weapon_stats = lambda: {
+        "min": 100.0, "max": 100.0, "delay": 2.0, "base_delay": 2.0}
+    session._combat_state.update({
+        "target_guid": target, "ranged_attacking": True,
+        "last_ranged_swing": 0.0, "ranged_interval": 2.0})
+    seen.clear()
+    before = spawn["current_health"]
+    await session._player_ranged_attack(time.monotonic() + 10.0)
+    assert seen and seen[-1][0] == 1
+    assert before - spawn["current_health"] == seen[-1][2]
+
+
+@_async_test
+async def test_melee_absorbs_creature_shield_and_creature_melee_absorbs_player_shield():
+    session = FakeUnit()
+    target = session.add_creature(11, x=1.0)
+    spawn = session._spawns[11]
+    shield = spells.get_spell_template(WORLD_DB, 17)
+    await session._apply_aura_from_effect(
+        shield, shield.effects[0], 0, session.player_guid, target,
+        20, target_kind="creature")
+    creature_auras = session._combat_state["creature_auras"][11]
+    creature_auras[0]["absorb_remaining"] = 1000
+    session._roll_melee = lambda table: "hit"
+    session._roll_weapon_procs = mock.AsyncMock()
+
+    before = spawn["current_health"]
+    await session._player_melee_attack(
+        {"min": 100.0, "max": 100.0, "delay": 2.0}, target, spawn)
+    assert spawn["current_health"] == before
+    assert _attacker_state_flags(session) & 0x00000020   # HITINFO_ABSORB
+
+    # The reverse direction: creature melee is absorbed by the player shield.
+    session._combat_state["creature_auras"].clear()
+    await session._apply_aura_from_effect(
+        shield, shield.effects[0], 0, session.player_guid,
+        session.player_guid, 20, target_kind="player")
+    session._combat_state["auras"][0]["absorb_remaining"] = 1000
+    session._combat_state["aggro"][11] = {
+        "guid": 11, "entry": 1011, "map": 0, "last_swing": 0.0,
+        "chase_until": 0.0, "pos": None, "facing": None,
+        "face_until": 0.0, "ai": None, "threat": 0.0,
+        "threat_table": {session.player_guid: 0.0},
+        "target_guid": session.player_guid, "taunt_target": 0,
+        "taunt_until": 0.0, "fleeing": False, "flee_until": 0.0,
+        "last_mana_regen": 0.0, "last_power_update": 0.0,
+    }
+    session._creature_ai_state = mock.AsyncMock(return_value=None)
+    session._face_creature_at_player = mock.AsyncMock()
+    session._creature_damage = lambda spawn: 50.0
+    session._has_line_of_sight = mock.AsyncMock(return_value=True)
+    health = int(session.character["health"])
+    session.sent.clear()
+    await session._creature_combat_tick(11, time.monotonic() + 10.0)
+    assert int(session.character["health"]) == health
+    assert _attacker_state_flags(session) & 0x00000020   # HITINFO_ABSORB
+
+
+@_async_test
+async def test_stunned_player_cannot_dodge_parry_or_block():
+    session = FakeUnit()
+    stun = spells.get_spell_template(WORLD_DB, 25)
+    await session._apply_aura_from_effect(
+        stun, stun.effects[0], 0, session.player_guid,
+        session.player_guid, 20, target_kind="player")
+    session.character.update({
+        "has_shield": True, "dodge_chance": 25.0,
+        "parry_chance": 25.0, "block_chance": 25.0})
+    table = dict(session._creature_melee_table(20))
+    assert table["dodge"] == 0
+    assert table["parry"] == 0
+    assert table["block"] == 0
+    assert table["miss"] > 0
+
+def test_combat_rating_curves_are_level_scaled():
+    assert abs(CR.rating_bonus(
+        WORLD_DB, CR.CR_CRIT_MELEE, 459, 80, 1) - 10.0) < 0.05
+    assert abs(CR.rating_bonus(
+        WORLD_DB, CR.CR_HIT_MELEE, 328, 80, 1) - 10.0) < 0.1
+    assert abs(CR.rating_bonus(
+        WORLD_DB, CR.CR_EXPERTISE, 82, 80, 1) - 10.0) < 0.1
+    # The same rating is worth much more at 60 than at 80.
+    low = CR.rating_bonus(WORLD_DB, CR.CR_CRIT_MELEE, 140, 60, 1)
+    high = CR.rating_bonus(WORLD_DB, CR.CR_CRIT_MELEE, 140, 80, 1)
+    assert low > high * 2
+
+
+@_async_test
+async def test_weapon_and_defense_skill_attack_table():
+    session = FakeUnit(char_class=1, level=20)
+    table = dict(session._player_melee_table(23))
+    # 15 defense over weapon skill: 5% + 1% + 5 * 0.4%.
+    assert abs(table["miss"] - 8.0) < 0.01
+    assert abs(table["dodge"] - 6.5) < 0.01
+    assert abs(table["parry"] - 8.0) < 0.01
+    assert abs(table["glancing"] - 25.0) < 0.01
+    base_crit = float(session.character["crit_chance"])
+    assert table["crit"] < base_crit
+    assert abs(table["crit"] - max(0.0, base_crit - 3.0)) < 0.01
+
+
+@_async_test
+async def test_avoidance_uses_class_caps_and_parry_capability():
+    mage = FakeUnit(char_class=8)
+    assert mage.character["dodge_chance"] > 0
+    assert mage.character["parry_chance"] == 0
+    warrior = FakeUnit(char_class=1)
+    assert warrior.character["parry_chance"] >= 5.0
+    assert warrior.character["block_chance"] == 0
+
+
+@_async_test
+async def test_armor_penetration_uses_percentage():
+    session = FakeUnit()
+    target = session.add_creature(11, x=1.0)
+    spawn = session._spawns[11]
+    spawn["armor"] = 10000
+    session._roll_melee = lambda table: "hit"
+    session._roll_weapon_procs = mock.AsyncMock()
+
+    spawn["current_health"] = 500
+    await session._player_melee_attack(
+        {"min": 100.0, "max": 100.0, "delay": 2.0}, target, spawn)
+    plain = 500 - spawn["current_health"]
+
+    spawn["current_health"] = 500
+    session.character["armor_penetration_pct"] = 50.0
+    await session._player_melee_attack(
+        {"min": 100.0, "max": 100.0, "delay": 2.0}, target, spawn)
+    penetrated = 500 - spawn["current_health"]
+    assert penetrated > plain
+
+
+@_async_test
+async def test_main_and_offhand_swings_are_separate():
+    session = FakeUnit()
+    target = session.add_creature(11, x=1.0)
+    session._combat_state["target_guid"] = target
+    session.character["o"] = 0.0
+    session._can_dual_wield = lambda: True
+    session._has_line_of_sight = mock.AsyncMock(return_value=True)
+    calls = []
+
+    async def attack(weapon, target_guid, spawn, **kwargs):
+        calls.append(kwargs)
+        return False
+
+    session._player_melee_attack = attack
+    weapon = {"min": 1.0, "max": 2.0, "delay": 2.0}
+    await session._player_swing(10.0, weapon)
+    assert len(calls) == 1
+    assert not calls[-1].get("offhand_swing")
+    await session._player_offhand_swing(10.0, weapon)
+    assert len(calls) == 2
+    assert calls[-1].get("offhand_swing") is True
+
+
+@_async_test
+async def test_ranged_table_and_ammo_selection():
+    session = FakeUnit()
+    session.character["ranged_crit_chance"] = 12.0
+    session.character["ranged_hit_bonus"] = 3.0
+    table = dict(session._player_ranged_table(20))
+    assert abs(table["crit"] - 12.0) < 0.01
+    assert abs(table["miss"] - 2.0) < 0.01
+
+    session.character["inventory"] = {
+        30: {"item_entry": 2512, "stack_count": 5}}
+    session._item_template_cached = lambda entry: {
+        "class": 6, "subclass": 2,
+        "damage_min1": 1.0, "damage_max1": 2.0}
+    ammo = session._ranged_ammo({
+        "ammo_type": 2, "inventory_type": 15, "subclass": 2})
+    assert ammo is not None and ammo["slot"] == 30
+    session._remove_item_from_slot = mock.AsyncMock(return_value=1)
+    assert await session._consume_ranged_ammo(ammo)
+    session._remove_item_from_slot.assert_awaited_once_with(
+        30, 1, notify_quests=False)
+
+    session.character["inventory"] = {
+        17: {"item_entry": 25861, "stack_count": 3}}
+    thrown = session._ranged_ammo({
+        "ammo_type": 4, "inventory_type": 25, "subclass": 16,
+        "damage_min1": 2.0, "damage_max1": 4.0})
+    assert thrown is not None and thrown["kind"] == "thrown"
+    assert session._ranged_min_range(75) == 5.0
+    assert session._ranged_min_range(5019) == 0.0
+
+@_async_test
+async def test_block_outcome_reduces_player_damage():
+    session = FakeUnit()
+    target = session.add_creature(11, x=1.0)
+    spawn = session._spawns[11]
+    spawn["block_value"] = 1000
+    session._roll_melee = lambda table: "block"
+    session._roll_weapon_procs = mock.AsyncMock()
+    before = spawn["current_health"]
+    await session._player_melee_attack(
+        {"min": 100.0, "max": 100.0, "delay": 2.0}, target, spawn)
+    assert spawn["current_health"] == before
+    packet = [payload for opcode, payload in session.sent
+              if opcode == int(Opcodes.SMSG_ATTACKERSTATEUPDATE)][-1]
+    flags = struct.unpack_from("<I", packet, 0)[0]
+    assert flags & 0x00002000          # HITINFO_BLOCK
+
+
+@_async_test
+async def test_resilience_reduces_incoming_crit_damage():
+    session = FakeUnit()
+    session.character["resilience_pct"] = 33.0
+    session.character["health"] = 1000
+    template = spells.get_spell_template(WORLD_DB, 116)
+    await session._deal_spell_damage(
+        session.player_guid, 100, spells.SCHOOL_FROST, template,
+        session.player_guid, critical=True)
+    assert session.character["health"] == 933
+
+def test_partial_resist_distribution_and_binary_spells():
+    assert CR.full_resist_percent(0.0) == 0.0
+    row = CR._partial_row_inflated(5000)
+    assert 9000 <= sum(row) <= 11000
+    fraction = CR.partial_resist_fraction(50.0)
+    assert 0.0 <= fraction <= 0.9
+    assert spells.get_spell_template(WORLD_DB, 118).is_binary()   # Polymorph
+    assert not spells.get_spell_template(WORLD_DB, 116).is_binary()  # Frostbolt
+    assert spells.get_spell_template(WORLD_DB, 772).is_bleed()    # Rend
+
+
+@_async_test
+async def test_periodic_crit_aura_makes_dots_crit():
+    session = FakeUnit(char_class=5)
+    creature_guid = session.add_creature(12, x=1.0)
+    pandemic = spells.get_spell_template(WORLD_DB, 58435)
+    await session._apply_aura_from_effect(
+        pandemic, pandemic.effects[0], 0, session.player_guid,
+        session.player_guid, 80, target_kind="player")
+    pain = spells.get_spell_template(WORLD_DB, 589)
+    session._apply_periodic_aura(
+        pain, pain.effects[0], 0, 80, creature_guid)
+    dot = next(d for d in session._combat_state["dots"]
+               if int(d["spell_id"]) == 589)
+    assert dot["can_crit"]
+    base = int(dot["amount"])
+    session.character["spell_crit_chance"] = 100.0
+    recorded = []
+
+    async def damage(target_guid, amount, school, spell_id, caster_guid,
+                     periodic=False, critical=False):
+        recorded.append((int(amount), bool(critical)))
+        return False
+
+    session._deal_damage_to_target = damage
+    await session._apply_dot_tick(dot)
+    assert recorded and recorded[-1] == (int(base * 1.5), True)
+
+
+def test_creature_spell_miss_chance_and_pushback():
+    now = time.monotonic()
+    state = {"aggro": {5: {"ai": {"cast": {
+        "finish_at": now + 1.0, "pushbacks": 0}}}}}
+    ai = types.SimpleNamespace(
+        character={"level": 20},
+        _spell_target_kind=lambda guid: "player",
+        _peer_session_for_guid=lambda guid: None,
+        _get_combat_state=lambda: state,
+    )
+    assert CreatureAIMixin._creature_spell_miss_chance(ai, 1, 20) == 4.0
+    assert CreatureAIMixin._creature_spell_miss_chance(ai, 1, 17) == 13.0
+    CreatureAIMixin._creature_spell_pushback(ai, 5)
+    cast = state["aggro"][5]["ai"]["cast"]
+    assert cast["pushbacks"] == 1
+    assert cast["finish_at"] > now + 1.0
+    CreatureAIMixin._creature_spell_pushback(ai, 5)
+    CreatureAIMixin._creature_spell_pushback(ai, 5)
+    assert cast["pushbacks"] == 2
+
+@_async_test
+async def test_periodic_tick_interval_scales_with_spell_haste():
+    session = FakeUnit(char_class=5)
+    target = session.add_creature(13, x=1.0)
+    haste = spells.get_spell_template(WORLD_DB, 2895)
+    await session._apply_aura_from_effect(
+        haste, haste.effects[0], 0, session.player_guid,
+        session.player_guid, 80, target_kind="player")
+    assert session._player_aura_mods()["spell_haste"] > 0
+    pain = spells.get_spell_template(WORLD_DB, 589)
+    session._apply_periodic_aura(
+        pain, pain.effects[0], 0, 80, target)
+    dot = next(d for d in session._combat_state["dots"]
+               if int(d["spell_id"]) == 589)
+    expected = 3.0 / (1.0 + session._player_aura_mods()["spell_haste"]
+                      / 100.0)
+    assert abs(float(dot["interval"]) - expected) < 0.01
+
+
+@_async_test
+async def test_magic_resistance_percent_caps_and_ignores_holy():
+    session = FakeUnit(char_class=5)
+    session.character["res_fire"] = 10000
+    percent = session._magic_resistance_percent(
+        session.player_guid, spells.SCHOOL_FIRE, 80, binary=False)
+    assert 0 < percent <= 75.0
+    assert session._magic_resistance_percent(
+        session.player_guid, spells.SCHOOL_HOLY, 80) == 0.0

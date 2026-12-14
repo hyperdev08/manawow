@@ -495,6 +495,93 @@ CREATE TABLE IF NOT EXISTS spell_templates(
   attributes_serverside INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS skill_line_ability(
+  spell_id INTEGER NOT NULL,
+  skill_line INTEGER NOT NULL,
+  race_mask INTEGER NOT NULL DEFAULT 0,
+  class_mask INTEGER NOT NULL DEFAULT 0,
+  min_rank INTEGER NOT NULL DEFAULT 0,
+  trivial_high INTEGER NOT NULL DEFAULT 0,
+  trivial_low INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_skill_line_ability_spell
+  ON skill_line_ability(spell_id);
+
+CREATE TABLE IF NOT EXISTS totem_categories(
+  id INTEGER PRIMARY KEY,
+  category_type INTEGER NOT NULL DEFAULT 0,
+  category_mask INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS talent_tabs(
+  id INTEGER PRIMARY KEY,
+  class_mask INTEGER NOT NULL DEFAULT 0,
+  pet_talent_mask INTEGER NOT NULL DEFAULT 0,
+  order_index INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS talents(
+  id INTEGER PRIMARY KEY,
+  tab_id INTEGER NOT NULL DEFAULT 0,
+  tier_id INTEGER NOT NULL DEFAULT 0,
+  column_index INTEGER NOT NULL DEFAULT 0,
+  spell_rank1 INTEGER NOT NULL DEFAULT 0,
+  spell_rank2 INTEGER NOT NULL DEFAULT 0,
+  spell_rank3 INTEGER NOT NULL DEFAULT 0,
+  spell_rank4 INTEGER NOT NULL DEFAULT 0,
+  spell_rank5 INTEGER NOT NULL DEFAULT 0,
+  prereq_talent INTEGER NOT NULL DEFAULT 0,
+  prereq_rank INTEGER NOT NULL DEFAULT 0
+);
+
+-- CreatureFamily.dbc: pet_talent_type is -1 for non-hunter-pet families,
+-- otherwise 0/1/2 for Ferocity/Tenacity/Cunning.
+CREATE TABLE IF NOT EXISTS creature_family(
+  id INTEGER PRIMARY KEY,
+  pet_talent_type INTEGER NOT NULL DEFAULT -1
+);
+
+-- 3.3.5 combat-rating curves (gtCombatRatings.dbc) and per-class scalars.
+CREATE TABLE IF NOT EXISTS combat_ratings(
+  level INTEGER NOT NULL,
+  rating_type INTEGER NOT NULL,
+  rating REAL NOT NULL,
+  PRIMARY KEY(level, rating_type)
+);
+CREATE TABLE IF NOT EXISTS combat_rating_scalars(
+  class INTEGER NOT NULL,
+  rating_type INTEGER NOT NULL,
+  ratio REAL NOT NULL DEFAULT 1.0,
+  PRIMARY KEY(class, rating_type)
+);
+CREATE TABLE IF NOT EXISTS melee_crit_chance(
+  class INTEGER NOT NULL,
+  level INTEGER NOT NULL,
+  chance REAL NOT NULL,
+  PRIMARY KEY(class, level)
+);
+CREATE TABLE IF NOT EXISTS melee_crit_base(
+  class INTEGER PRIMARY KEY,
+  base REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spell_crit_chance(
+  class INTEGER NOT NULL,
+  level INTEGER NOT NULL,
+  chance REAL NOT NULL,
+  PRIMARY KEY(class, level)
+);
+CREATE TABLE IF NOT EXISTS spell_crit_base(
+  class INTEGER PRIMARY KEY,
+  base REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS glyph_properties(
+  id INTEGER PRIMARY KEY,
+  spell_id INTEGER NOT NULL DEFAULT 0,
+  slot_flags INTEGER NOT NULL DEFAULT 0,
+  icon_id INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS creature_template_spells(
   entry INTEGER NOT NULL DEFAULT 0,
   set_id INTEGER NOT NULL DEFAULT 0,
@@ -843,6 +930,18 @@ _PLAYERCREATEINFO_SQL = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "playercreateinfo.sql")
 _SPELL_ENCHANT_SQL = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "spell_item_enchantment.sql")
+_GLYPH_PROPERTIES_SQL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "glyph_properties.sql")
+_SKILL_LINE_ABILITY_SQL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "skill_line_ability.sql")
+_TOTEM_CATEGORIES_SQL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "totem_categories.sql")
+_TALENTS_SQL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "talents.sql")
+_CREATURE_FAMILY_SQL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "creature_family.sql")
+_COMBAT_RATINGS_SQL = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "combat_ratings.sql")
 
 
 def _seed_spell_item_enchantment(con: sqlite3.Connection) -> None:
@@ -861,6 +960,79 @@ def _seed_spell_item_enchantment(con: sqlite3.Connection) -> None:
         con.executescript(handle.read())
     con.commit()
 
+
+
+def _seed_glyph_properties(con: sqlite3.Connection) -> None:
+    """Load the bundled GlyphProperties.dbc rows (glyph effect -> spell)."""
+    count = con.execute("SELECT COUNT(*) FROM glyph_properties").fetchone()[0]
+    if count:
+        return
+    if not os.path.exists(_GLYPH_PROPERTIES_SQL):
+        return
+    with open(_GLYPH_PROPERTIES_SQL, encoding="utf-8") as handle:
+        con.executescript(handle.read())
+    con.commit()
+
+
+def _seed_skill_line_ability(con: sqlite3.Connection) -> None:
+    """Load bundled profession rows from SkillLineAbility.dbc."""
+    count = con.execute(
+        "SELECT COUNT(*) FROM skill_line_ability").fetchone()[0]
+    if count:
+        return
+    if not os.path.exists(_SKILL_LINE_ABILITY_SQL):
+        return
+    with open(_SKILL_LINE_ABILITY_SQL, encoding="utf-8") as handle:
+        con.executescript(handle.read())
+    con.commit()
+
+
+def _seed_totem_categories(con: sqlite3.Connection) -> None:
+    """Load bundled TotemCategory.dbc rows (crafting tool categories)."""
+    count = con.execute("SELECT COUNT(*) FROM totem_categories").fetchone()[0]
+    if count:
+        return
+    if not os.path.exists(_TOTEM_CATEGORIES_SQL):
+        return
+    with open(_TOTEM_CATEGORIES_SQL, encoding="utf-8") as handle:
+        con.executescript(handle.read())
+    con.commit()
+
+
+def _seed_talents(con: sqlite3.Connection) -> None:
+    """Load bundled Talent.dbc/TalentTab.dbc rows."""
+    count = con.execute("SELECT COUNT(*) FROM talents").fetchone()[0]
+    if count:
+        return
+    if not os.path.exists(_TALENTS_SQL):
+        return
+    with open(_TALENTS_SQL, encoding="utf-8") as handle:
+        con.executescript(handle.read())
+    con.commit()
+
+
+def _seed_creature_family(con: sqlite3.Connection) -> None:
+    """Load bundled CreatureFamily.dbc pet-talent types."""
+    count = con.execute("SELECT COUNT(*) FROM creature_family").fetchone()[0]
+    if count:
+        return
+    if not os.path.exists(_CREATURE_FAMILY_SQL):
+        return
+    with open(_CREATURE_FAMILY_SQL, encoding="utf-8") as handle:
+        con.executescript(handle.read())
+    con.commit()
+
+
+def _seed_combat_ratings(con: sqlite3.Connection) -> None:
+    """Load the 3.3.5 combat-rating curves and class scalars."""
+    count = con.execute("SELECT COUNT(*) FROM combat_ratings").fetchone()[0]
+    if count:
+        return
+    if not os.path.exists(_COMBAT_RATINGS_SQL):
+        return
+    with open(_COMBAT_RATINGS_SQL, encoding="utf-8") as handle:
+        con.executescript(handle.read())
+    con.commit()
 
 
 def _seed_playercreateinfo(con: sqlite3.Connection) -> None:
@@ -920,6 +1092,12 @@ def init_creature_db(path: str) -> None:
         # table, so seed them before the demo-population early return.
         _seed_playercreateinfo(con)
         _seed_spell_item_enchantment(con)
+        _seed_glyph_properties(con)
+        _seed_skill_line_ability(con)
+        _seed_totem_categories(con)
+        _seed_talents(con)
+        _seed_creature_family(con)
+        _seed_combat_ratings(con)
         if con.execute("SELECT COUNT(*) FROM creature_spawns").fetchone()[0]:
             con.commit()
             return

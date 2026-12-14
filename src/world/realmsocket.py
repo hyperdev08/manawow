@@ -32,12 +32,14 @@ from src.world.worldsocket.groups import GroupsMixin
 from src.world.worldsocket.inventory import InventoryMixin
 from src.world.worldsocket.loot import LootMixin
 from src.world.worldsocket.peers import PeersMixin
+from src.world.worldsocket.pets import PetsMixin
 from src.world.worldsocket.player_movement import PlayerMovementMixin
 from src.world.worldsocket.quests import QuestsMixin
 from src.world.worldsocket.runes import RunesMixin
 from src.world.worldsocket.spells import SpellsMixin
 from src.world.worldsocket.stats import StatsMixin
 from src.world.worldsocket.summons import SummonsMixin
+from src.world.worldsocket.talents import TalentsMixin
 from src.world.worldsocket.taxi import TaxiMixin
 from src.world.worldsocket.trainers import TrainersMixin
 from src.world.worldsocket.vendors import VendorsMixin
@@ -67,10 +69,12 @@ class WorldSocket(
     CreatureMovementMixin,
     GroupsMixin,
     SummonsMixin,
+    PetsMixin,
     LootMixin,
     InventoryMixin,
     QuestsMixin,
     VendorsMixin,
     TrainersMixin,
+    TalentsMixin,
 ):
     """One connected 3.3.5a client; see the mixins for each subsystem."""

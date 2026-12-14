@@ -537,6 +537,16 @@ class QuestsMixin:
         )
         if xp:
             await self._award_xp(xp, 0)
+        bonus_talents = int(quest.get("bonus_talents") or 0)
+        if bonus_talents:
+            self.character["bonus_talents"] = max(
+                0, int(self.character.get("bonus_talents", 0) or 0)
+                + bonus_talents)
+            await run_db_write(
+                character_db.add_bonus_talents, path,
+                int(self.player_guid), bonus_talents)
+            if hasattr(self, "_send_talents_info"):
+                await self._send_talents_info()
         if int(quest.get("rew_spell_cast") or 0) or int(quest.get("rew_spell") or 0):
             self.log.debug(f"Quest {quest_id} reward spell not applied (not supported)")
         self.log.info(f"'{self.character.get('name')}' completed quest {quest_id} "
@@ -550,6 +560,15 @@ class QuestsMixin:
 
     async def _quest_on_creature_killed(self, guid: int, entry: int) -> None:
         """``Player::KilledMonsterCredit`` for every matching kill objective."""
+        await self._quest_credit_kill_entry(entry, int(guid))
+
+    async def _quest_credit_kill_entry(self, entry: int,
+                                       guid: int = 0) -> None:
+        """Credit kill objectives for one creature entry.
+
+        ``guid`` is only used for ``SMSG_QUESTUPDATE_ADD_KILL``; spell effects
+        credit by entry and pass zero.
+        """
         log = self._quest_log_map()
         if not log:
             return
@@ -619,6 +638,22 @@ class QuestsMixin:
                 changed = True
         if changed:
             await self._send_visible_questgiver_statuses()
+
+    async def _spell_complete_quest(self, quest_id: int) -> None:
+        """``SPELL_EFFECT_QUEST_COMPLETE``: mark an active quest complete."""
+        quest = Q.get_quest_template(
+            self.config.database.world_path, int(quest_id))
+        if quest is None:
+            return
+        state = self._quest_log_map().get(int(quest_id))
+        if state is None or int(state["status"]) == Q.QUEST_STATUS_COMPLETE:
+            return
+        state["status"] = Q.QUEST_STATUS_COMPLETE
+        await self._save_quest(int(quest_id), state)
+        await self._send_quest_slot(int(quest_id), state)
+        await self.send_packet(
+            Opcodes.SMSG_QUESTUPDATE_COMPLETE,
+            Q.build_questupdate_complete(int(quest_id)))
 
     async def _quest_check_complete(self, quest_id: int, quest, state: dict) -> None:
         """Re-evaluate completion after a counter/item/explore change."""

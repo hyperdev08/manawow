@@ -410,6 +410,36 @@ class SocketBase:
                 await self.handle_trainer_list(data)
             elif opcode == Opcodes.CMSG_TRAINER_BUY_SPELL:
                 await self.handle_trainer_buy_spell(data)
+            elif opcode == Opcodes.CMSG_LEARN_TALENT:
+                await self.handle_learn_talent(data)
+            elif opcode == Opcodes.CMSG_LEARN_PREVIEW_TALENTS:
+                await self.handle_learn_preview_talents(data)
+            elif opcode == Opcodes.CMSG_PET_LEARN_TALENT:
+                await self.handle_pet_learn_talent(data)
+            elif opcode == Opcodes.CMSG_LEARN_PREVIEW_TALENTS_PET:
+                await self.handle_learn_preview_talents_pet(data)
+            elif opcode == Opcodes.CMSG_PET_UNLEARN:
+                await self.handle_pet_unlearn(data)
+            elif opcode == Opcodes.MSG_TALENT_WIPE_CONFIRM:
+                await self.handle_talent_wipe_confirm(data)
+            elif opcode == Opcodes.CMSG_UNLEARN_TALENTS:
+                await self.handle_unlearn_talents(data)
+            elif opcode == Opcodes.CMSG_PET_ACTION:
+                await self.handle_pet_action(data)
+            elif opcode == Opcodes.CMSG_PET_SET_ACTION:
+                await self.handle_pet_set_action(data)
+            elif opcode == Opcodes.CMSG_PET_SPELL_AUTOCAST:
+                await self.handle_pet_spell_autocast(data)
+            elif opcode == Opcodes.CMSG_PET_ABANDON:
+                await self.handle_pet_abandon(data)
+            elif opcode == Opcodes.CMSG_PET_STOP_ATTACK:
+                await self.handle_pet_stop_attack(data)
+            elif opcode == Opcodes.CMSG_PET_RENAME:
+                await self.handle_pet_rename(data)
+            elif opcode == Opcodes.CMSG_PET_NAME_QUERY:
+                await self.handle_pet_name_query(data)
+            elif opcode == Opcodes.CMSG_REQUEST_PET_INFO:
+                await self.handle_request_pet_info(data)
             elif opcode == Opcodes.CMSG_REPOP_REQUEST:
                 await self.handle_repop_request(data)
             elif opcode == Opcodes.CMSG_RECLAIM_CORPSE:
@@ -449,6 +479,8 @@ class SocketBase:
                 "ranged_interval": 2.0,
                 "last_swing": 0.0,
                 "swing_interval": 2.0,
+                "last_offhand_swing": 0.0,
+                "offhand_interval": 0.0,
                 "pending_cast": None,
                 "channel": None,
                 "school_lockout": {},
