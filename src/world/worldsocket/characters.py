@@ -10,6 +10,7 @@ from src.world import creature
 from src.world import trainer
 from src.world import vendor
 from src.world import login_packets
+from src.world import scripts as script_data
 
 from .constants import (
     CHAR_CREATE_FAILED,
@@ -263,12 +264,23 @@ class CharactersMixin:
         if spawn is None:
             self.log.debug(f"Gossip hello for unknown creature guid {guid}")
             return
-        if not (int(spawn["npc_flags"]) & 0x1):
+        overrides = (getattr(self, "_script_spawn_overrides", {})
+                     .get(int(spawn["guid"]), {}))
+        npc_flags = int(overrides.get("npc_flags", spawn["npc_flags"]))
+        if not (npc_flags & 0x1):
             self.log.debug(f"Creature {guid} has no gossip flag")
             return
 
-        is_vendor = bool(int(spawn["npc_flags"]) & vendor.NPC_FLAG_VENDOR)
-        menu_id = int(spawn["gossip_menu_id"])
+        is_vendor = bool(npc_flags & vendor.NPC_FLAG_VENDOR)
+        menu_id = int(overrides.get(
+            "gossip_menu_id", spawn["gossip_menu_id"]))
+        menu = (creature.get_gossip_menu(
+            self.config.database.world_path, menu_id) if menu_id else None)
+        if menu is not None and int(menu["script_id"] or 0) \
+                and hasattr(self, "_schedule_script"):
+            self._schedule_script(
+                script_data.SCRIPT_TYPE_GOSSIP, int(menu["script_id"]),
+                int(guid), int(self.player_guid))
         quests = (self._gossip_quest_items(spawn)
                   if hasattr(self, "_gossip_quest_items") else [])
         has_options = is_vendor or bool(menu_id and creature.get_gossip_options(
@@ -328,6 +340,12 @@ class CharactersMixin:
             )
             await self.send_packet(Opcodes.SMSG_GOSSIP_COMPLETE, b"")
             return
+
+        if int(option["script_id"] or 0) and hasattr(
+                self, "_schedule_script"):
+            self._schedule_script(
+                script_data.SCRIPT_TYPE_GOSSIP, int(option["script_id"]),
+                int(guid), int(self.player_guid))
 
         if int(option["option_type"]) == trainer.GOSSIP_OPTION_TRAINER:
             # CMaNGOS sends only SMSG_TRAINER_LIST here; the trainer window

@@ -12,6 +12,7 @@ from src.world import login_packets
 from src.world import movement
 from src.world import object_update
 from src.world import quests as Q
+from src.world import scripts as script_data
 from src.world import spells
 from src.world import update_fields as F
 
@@ -404,6 +405,15 @@ class GameObjectsMixin:
 
     async def _use_gameobject(self, guid: int, spawn) -> None:
         go_type = int(spawn["type"])
+        if hasattr(self, "_schedule_script"):
+            low_guid = int(spawn["guid"])
+            entry = int(spawn["entry"])
+            self._schedule_script(
+                script_data.SCRIPT_TYPE_GAMEOBJECT, low_guid,
+                int(guid), int(self.player_guid))
+            self._schedule_script(
+                script_data.SCRIPT_TYPE_GAMEOBJECT_TEMPLATE, entry,
+                int(guid), int(self.player_guid))
         if go_type in (gameobject.GAMEOBJECT_TYPE_DOOR, gameobject.GAMEOBJECT_TYPE_BUTTON):
             await self._toggle_gameobject(spawn)
         elif go_type == gameobject.GAMEOBJECT_TYPE_CHEST:

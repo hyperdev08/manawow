@@ -12,6 +12,7 @@ from src.protocol.opcodes import Opcodes
 from src.world import creature
 from src.world import login_packets
 from src.world import object_update
+from src.world import scripts as script_data
 from src.world import update_fields as F
 
 from .constants import (
@@ -470,6 +471,10 @@ class CreaturesMixin:
         for session in award_sessions:
             if hasattr(session, "_quest_on_creature_killed"):
                 await session._quest_on_creature_killed(int(guid), entry)
+        if tagger is not None and hasattr(tagger, "_schedule_script"):
+            tagger._schedule_script(
+                script_data.SCRIPT_TYPE_CREATURE_DEATH, int(entry),
+                int(guid), int(tagger_guid))
         self.log.info(
             f"Creature {entry} ({low_guid}) killed by {tagger_guid}, "
             f"awarded {xp} XP to {len(xp_awards)} player(s)")

@@ -16,6 +16,8 @@ from src.world import databases
 from src.world import gameobject
 from src.world import login_packets
 from src.world import object_update
+from src.world import quests as Q
+from src.world import scripts as script_data
 from src.world import spells
 
 from .constants import (
@@ -1782,9 +1784,192 @@ class SpellsMixin:
             login_packets.build_login_verify_world(self.character))
 
     async def _spell_send_event(self, event_id: int, template) -> None:
-        """Dispatch hook for ``SPELL_EFFECT_SEND_EVENT`` (scripts come later)."""
-        self.log.info(
-            f"Spell {template.id} ({template.name}) sends event {event_id}")
+        """``SPELL_EFFECT_SEND_EVENT``: start ``dbscripts_on_event``."""
+        if not event_id:
+            return
+        if hasattr(self, "_schedule_script"):
+            self._schedule_script(
+                script_data.SCRIPT_TYPE_EVENT, int(event_id),
+                int(self.player_guid), 0)
+        else:
+            self.log.info(
+                f"Spell {template.id} ({template.name}) sends event {event_id}")
+
+    async def _spell_dummy_effect(self, template, target_guid: int,
+                                  cast, index: int, effect: dict) -> None:
+        """``SPELL_EFFECT_DUMMY`` / ``SPELL_EFFECT_SCRIPT_EFFECT``.
+
+        CMaNGOS first runs the hardcoded spell-family switch, then starts the
+        generic DB script for the spell id.  The Python server has no
+        per-family switch, so the small registry below covers the common
+        generic cases and every remaining spell falls through to
+        ``dbscripts_on_spell`` (the same table CMaNGOS' ``ScriptsStart`` uses).
+        """
+        if await self._hardcoded_dummy_spell(template, target_guid):
+            return
+        if hasattr(self, "_run_spell_script"):
+            await self._run_spell_script(
+                int(template.id), int(self.player_guid),
+                int(target_guid or 0))
+            named = script_data.get_spell_script_name(
+                self.config.database.world_path, int(template.id))
+            if named:
+                self.log.debug(
+                    f"Spell {template.id} ({template.name}) uses the named "
+                    f"script {named}; only DB scripts are executed")
+
+    async def _hardcoded_dummy_spell(self, template, target_guid: int) -> bool:
+        """The generic (non-family) dummy cases shared by most classes."""
+        spell_id = int(template.id)
+        player_guid = int(self.player_guid)
+        target = int(target_guid or player_guid)
+        if spell_id == 7671:                       # Transformation (worgen)
+            await self._cast_triggered(24085, player_guid)
+            return True
+        if spell_id == 3360:                       # Curse of the Eye
+            await self._cast_triggered(
+                10651 if int(self.character.get("gender", 0)) == 0 else 10653,
+                target)
+            return True
+        if spell_id == 8063:                       # Deviate Fish
+            await self._cast_triggered(
+                random.choice((8064, 8065, 8066, 8067, 8068)), player_guid)
+            return True
+        if spell_id == 8213:                       # Savory Deviate Delight
+            male = int(self.character.get("gender", 0)) == 0
+            if random.randint(0, 1):
+                await self._cast_triggered(8219 if male else 8220, player_guid)
+            else:
+                await self._cast_triggered(8221 if male else 8222, player_guid)
+            return True
+        if spell_id == 5249:                       # Ice Lock
+            await self._cast_triggered(22856, target)
+            return True
+        if spell_id == 17512:                      # Piccolo of the Flaming Fire
+            if hasattr(self, "_script_emote"):
+                await self._script_emote(target, 16)    # EMOTE_STATE_DANCE
+            return True
+        if spell_id == 20589:                      # Escape Artist
+            await self._remove_movement_auras(target)
+            return True
+        if spell_id == 12975:                      # Last Stand
+            await self._cast_triggered(12976, player_guid)
+            return True
+        if spell_id in (1454, 1455, 1456):         # Life Tap
+            cost = max(1, int(template.effect_value(
+                0, int(self.character.get("level", 1)))))
+            health = int(self.character.get("health", 0))
+            if health <= cost:
+                return True
+            await self._set_player_health(health - cost)
+            power = min(self._max_power(),
+                        int(self.character.get("power", 0)) + cost)
+            await self._set_player_power(power)
+            await self._send_spell_energize_log(
+                player_guid, player_guid, template.id, 0, cost)
+            return True
+        if spell_id in (24194, 24195):             # Uther's / Grom's Tribute
+            race = int(self.character.get("race", 1))
+            tribute = {
+                24194: {1: 24105, 3: 24107, 4: 24108, 7: 24106, 11: 69533},
+                24195: {2: 24104, 5: 24103, 6: 24102, 8: 24101, 10: 69530},
+            }[spell_id]
+            triggered = tribute.get(race)
+            if triggered:
+                await self._cast_triggered(triggered, player_guid)
+            return True
+        return False
+
+    async def _remove_movement_auras(self, target_guid: int) -> None:
+        """Remove root/slow auras (Escape Artist, freedom effects)."""
+        player = (self if self._is_player_guid(target_guid)
+                  else (self._peer_session_for_guid(target_guid)
+                        if hasattr(self, "_peer_session_for_guid") else None))
+        if player is None:
+            return
+        for aura in list(player._get_combat_state().get("auras", ())):
+            if any(int(component.get("type") or 0) in (
+                    spells.SPELL_AURA_MOD_ROOT,
+                    spells.SPELL_AURA_MOD_DECREASE_SPEED)
+                   for component in aura.get("components", ())):
+                await player._remove_player_aura_spell(
+                    int(aura.get("spell_id") or 0))
+
+    async def _spell_extra_attacks(self, target_guid: int, count: int) -> None:
+        """``SPELL_EFFECT_ADD_EXTRA_ATTACKS``: immediate extra melee swings."""
+        if not target_guid or count <= 0:
+            return
+        low = creature.creature_low_guid(int(target_guid))
+        spawn = self._get_creature_spawn(low)
+        if spawn is None or int(spawn["dead_since"] or 0) > 0:
+            return
+        if self._distance(self._player_position(),
+                          self._creature_position(low)) > self._melee_reach(spawn):
+            return
+        weapon = self._player_weapon_stats()
+        for _ in range(min(5, int(count))):
+            await self._player_melee_attack(
+                weapon, int(target_guid), spawn, slot=15)
+
+    async def _spell_send_taxi(self, path_id: int) -> None:
+        """``SPELL_EFFECT_SEND_TAXI``: start a fixed taxi path."""
+        if not path_id or not hasattr(self, "_taxi_data"):
+            return
+        data = self._taxi_data()
+        if data is None:
+            return
+        points = [(node.x, node.y, node.z)
+                  for node in data.path_nodes.get(int(path_id), ())
+                  if node.map == int(self.character.get("map", 0) or 0)]
+        if not points:
+            return
+        path = next((entry for entry in data.paths.values()
+                     if entry.id == int(path_id)), None)
+        node = data.nodes.get(path.source) if path is not None else None
+        mount = node.mount_for(self._taxi_alliance()) if node is not None else 0
+        if not mount:
+            return
+        from src.world import taxi
+        nodes = [path.source, path.destination] if path is not None else []
+        route = taxi.Route(nodes, 0, points, mount)
+        await self._start_flight(route, int(mount))
+
+    async def _spell_clear_quest(self, quest_id: int) -> None:
+        """``SPELL_EFFECT_CLEAR_QUEST``: remove the quest and its source item."""
+        if not quest_id or not hasattr(self, "_quest_log_map"):
+            return
+        state = self._quest_log_map().pop(int(quest_id), None)
+        if state is None:
+            return
+        await run_db_write(
+            Q.delete_quest, self.config.database.world_path,
+            int(self.player_guid), int(quest_id))
+        await self._send_quest_slot(int(quest_id), None,
+                                    slot=int(state["slot"]))
+        quest = Q.get_quest_template(
+            self.config.database.world_path, int(quest_id))
+        if quest is not None and int(quest.get("src_item_id") or 0):
+            await self._quest_take_items(
+                int(quest["src_item_id"]),
+                max(1, int(quest.get("src_item_count") or 1)))
+        await self._send_visible_questgiver_statuses()
+
+    async def _spell_fail_quest(self, quest_id: int) -> None:
+        """``SPELL_EFFECT_QUEST_FAIL``: move an active quest to failed."""
+        if not quest_id or not hasattr(self, "_quest_log_map"):
+            return
+        state = self._quest_log_map().get(int(quest_id))
+        if state is None:
+            return
+        state["status"] = Q.QUEST_STATUS_FAILED
+        await self._save_quest(int(quest_id), state)
+        await self._send_quest_slot(int(quest_id), state)
+
+    async def _spell_offer_quest(self, quest_id: int) -> None:
+        """``SPELL_EFFECT_QUEST_OFFER``: the client asks for the quest next."""
+        if quest_id:
+            self.log.debug(f"Quest offer effect for quest {quest_id}")
+
 
     async def _apply_spell_effects(self, cast, template, target_guid: int) -> None:
         """Roll and apply every effect of a completed cast."""
@@ -1842,6 +2027,50 @@ class SpellsMixin:
             if etype == spells.SPELL_EFFECT_CHARGE:
                 if target_guid:
                     await self._charge_target(target_guid)
+                continue
+            if etype == spells.SPELL_EFFECT_CHARGE_DEST:
+                if cast is not None and getattr(cast, "has_dest", False):
+                    await self._teleport_nearby(
+                        float(cast.x), float(cast.y), float(cast.z),
+                        float(self.character.get("o", 0.0) or 0.0))
+                continue
+            if etype in (spells.SPELL_EFFECT_DUMMY,
+                         spells.SPELL_EFFECT_SCRIPT_EFFECT):
+                await self._spell_dummy_effect(
+                    template, target_guid, cast, index, effect)
+                continue
+            if etype == spells.SPELL_EFFECT_ADD_EXTRA_ATTACKS:
+                count = max(0, int(template.effect_value(
+                    index, caster_level) or 0))
+                if target_guid and count:
+                    await self._spell_extra_attacks(target_guid, count)
+                continue
+            if etype == spells.SPELL_EFFECT_LEAP_BACK:
+                if target_guid:
+                    await self._apply_knockback(
+                        target_guid,
+                        max(5, int(effect.get("misc_value") or 20)),
+                        template.school or 1)
+                continue
+            if etype == spells.SPELL_EFFECT_SEND_TAXI:
+                await self._spell_send_taxi(
+                    int(effect.get("misc_value") or 0))
+                continue
+            if etype == spells.SPELL_EFFECT_CLEAR_QUEST:
+                await self._spell_clear_quest(
+                    int(effect.get("misc_value") or 0))
+                continue
+            if etype == spells.SPELL_EFFECT_QUEST_FAIL:
+                await self._spell_fail_quest(
+                    int(effect.get("misc_value") or 0))
+                continue
+            if etype == spells.SPELL_EFFECT_QUEST_OFFER:
+                await self._spell_offer_quest(
+                    int(effect.get("misc_value") or 0))
+                continue
+            if etype == spells.SPELL_EFFECT_WEAPON:
+                # Weapon proficiency is applied by the companion
+                # SPELL_EFFECT_PROFICIENCY (60) on the same spell.
                 continue
             if etype == spells.SPELL_EFFECT_JUMP:
                 if target_guid:

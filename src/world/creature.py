@@ -28,6 +28,7 @@ import sqlite3
 from typing import Dict, List, Optional, Tuple
 
 from src.common import sqlite_tuning
+from src.world import scripts
 from src.world.update_fields import CREATURE_HIGH_GUID
 
 
@@ -271,7 +272,8 @@ CREATE TABLE IF NOT EXISTS creature_movement_template(
 
 CREATE TABLE IF NOT EXISTS gossip_menus(
   menu_id INTEGER PRIMARY KEY,
-  text_id INTEGER NOT NULL DEFAULT 0
+  text_id INTEGER NOT NULL DEFAULT 0,
+  script_id INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS gossip_options(
@@ -285,6 +287,7 @@ CREATE TABLE IF NOT EXISTS gossip_options(
   box_text TEXT NOT NULL DEFAULT '',
   action_menu_id INTEGER NOT NULL DEFAULT 0,
   action_text_id INTEGER NOT NULL DEFAULT 0,
+  script_id INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(menu_id, option_index)
 );
 
@@ -1064,6 +1067,7 @@ def init_creature_db(path: str) -> None:
     try:
         con.executescript(CREATE_CREATURE_SQL)
         con.executescript(CREATE_CREATURE_EVENTS_SQL)
+        con.executescript(scripts.CREATE_SCRIPT_SQL)
         # Migrate creature_templates
         columns = {row[1] for row in con.execute("PRAGMA table_info(creature_templates)")}
         for column, declaration in _TEMPLATE_COLUMNS:
@@ -1088,6 +1092,13 @@ def init_creature_db(path: str) -> None:
                 con.execute(
                     f"ALTER TABLE creature_spawns ADD COLUMN {column} {declaration}"
                 )
+        for table in ("gossip_menus", "gossip_options"):
+            columns = {row[1] for row in con.execute(
+                f"PRAGMA table_info({table})")}
+            if columns and "script_id" not in columns:
+                con.execute(
+                    f"ALTER TABLE {table} ADD COLUMN script_id INTEGER"
+                    " NOT NULL DEFAULT 0")
         # Level-1 spells and action buttons have no connection to the spawn
         # table, so seed them before the demo-population early return.
         _seed_playercreateinfo(con)
@@ -1306,7 +1317,7 @@ def get_creature_movement(path: str, guid: int) -> List[sqlite3.Row]:
     con = sqlite_tuning.read_connection(path)
     return con.execute(
         "SELECT point, position_x, position_y, position_z, orientation,"
-        " wait_time FROM creature_movement WHERE id = ? ORDER BY point",
+        " wait_time, script_id FROM creature_movement WHERE id = ? ORDER BY point",
         (int(guid),),
     ).fetchall()
 
@@ -1317,7 +1328,7 @@ def get_creature_movement_template(path: str, entry: int,
     con = sqlite_tuning.read_connection(path)
     rows = con.execute(
         "SELECT point, position_x, position_y, position_z, orientation,"
-        " wait_time FROM creature_movement_template"
+        " wait_time, script_id FROM creature_movement_template"
         " WHERE entry = ? AND path_id = ? ORDER BY point",
         (int(entry), int(path_id)),
     ).fetchall()
@@ -1325,7 +1336,7 @@ def get_creature_movement_template(path: str, entry: int,
         # Some dumps store the only path for an entry under path id 0.
         rows = con.execute(
             "SELECT point, position_x, position_y, position_z, orientation,"
-            " wait_time FROM creature_movement_template"
+            " wait_time, script_id FROM creature_movement_template"
             " WHERE entry = ? AND path_id = 0 ORDER BY point",
             (int(entry),),
         ).fetchall()

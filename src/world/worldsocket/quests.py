@@ -21,6 +21,7 @@ from src.world import character_db
 from src.world import creature
 from src.world import gameobject
 from src.world import quests as Q
+from src.world import scripts as script_data
 from src.world import update_fields as F
 
 # How close a quest object (wanted poster, quest book) must be to talk to it.
@@ -315,6 +316,13 @@ class QuestsMixin:
             await self.send_packet(Opcodes.SMSG_GOSSIP_COMPLETE, b"")
             return
         accepted = await self._accept_quest(quest)
+        if accepted and hasattr(self, "_schedule_script"):
+            source = (int(self.player_guid)
+                      if self._giver_kind(spawn) == Q.GIVER_ITEM
+                      else int(guid))
+            self._schedule_script(
+                script_data.SCRIPT_TYPE_QUEST_START, int(quest_id),
+                source, int(self.player_guid))
         if accepted and self._giver_kind(spawn) == Q.GIVER_ITEM:
             # Consume the starting item before the client is told the gossip is
             # complete, so the persisted inventory is already consistent when
@@ -481,6 +489,10 @@ class QuestsMixin:
             return
         if not await self._reward_quest(quest, choice):
             return
+        if hasattr(self, "_schedule_script"):
+            self._schedule_script(
+                script_data.SCRIPT_TYPE_QUEST_END, int(quest_id),
+                int(guid), int(self.player_guid))
         # ``HandleQuestgiverChooseRewardOpcode``: offer the next quest of the
         # chain right away when the same NPC starts it.
         next_id = int(quest.get("next_quest_in_chain") or 0)

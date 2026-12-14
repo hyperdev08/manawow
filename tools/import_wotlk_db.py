@@ -1050,6 +1050,245 @@ def insert_vendor_rows(con, rows) -> int:
     return len(rows)
 
 
+# ``ScriptMapType`` order from CMaNGOS ``ScriptMgrDefines.h``.  Each dump table
+# stores rows keyed by ``id``; the interpreter selects them by that id.
+SCRIPT_DB_TABLES = {
+    "dbscripts_on_quest_end": 0,
+    "dbscripts_on_quest_start": 1,
+    "dbscripts_on_spell": 2,
+    "dbscripts_on_go_use": 3,
+    "dbscripts_on_go_template_use": 4,
+    "dbscripts_on_event": 5,
+    "dbscripts_on_gossip": 6,
+    "dbscripts_on_creature_death": 7,
+    "dbscripts_on_creature_movement": 8,
+    "dbscripts_on_relay": 9,
+}
+
+_DBSCRIPT_COLUMNS = (
+    "script_type", "id", "step", "delay", "priority", "command",
+    "datalong", "datalong2", "datalong3", "buddy_entry", "search_radius",
+    "data_flags", "dataint", "dataint2", "dataint3", "dataint4",
+    "datafloat", "x", "y", "z", "o", "speed", "condition_id", "comments",
+)
+
+
+def build_dbscript_rows(text: str) -> tuple[list[tuple], dict[str, int]]:
+    """Flatten every ``dbscripts_on_*`` table into ``dbscripts`` rows.
+
+    CMaNGOS orders a script's rows by ``(delay, priority)``; the step column
+    preserves that order so the interpreter can replay absolute delays.
+    """
+    rows: list[tuple] = []
+    counts: dict[str, int] = {}
+    for table, script_type in SCRIPT_DB_TABLES.items():
+        _, raw_rows = wotlk_dump.rows(text, table)
+        grouped: dict[int, list[dict]] = {}
+        for raw in raw_rows:
+            script_id = _sqlite_int(raw.get("id"))
+            if script_id:
+                grouped.setdefault(script_id, []).append(raw)
+        table_count = 0
+        for script_id, items in grouped.items():
+            items.sort(key=lambda raw: (
+                _sqlite_int(raw.get("delay")),
+                _sqlite_int(raw.get("priority")),
+            ))
+            for step, raw in enumerate(items):
+                rows.append((
+                    script_type, script_id, step,
+                    _sqlite_int(raw.get("delay")),
+                    _sqlite_int(raw.get("priority")),
+                    _sqlite_int(raw.get("command")),
+                    _sqlite_int(raw.get("datalong")),
+                    _sqlite_int(raw.get("datalong2")),
+                    _sqlite_int(raw.get("datalong3")),
+                    _sqlite_int(raw.get("buddy_entry")),
+                    _sqlite_int(raw.get("search_radius")),
+                    _sqlite_int(raw.get("data_flags")),
+                    _sqlite_int(raw.get("dataint")),
+                    _sqlite_int(raw.get("dataint2")),
+                    _sqlite_int(raw.get("dataint3")),
+                    _sqlite_int(raw.get("dataint4")),
+                    _sqlite_float(raw.get("datafloat")),
+                    _sqlite_float(raw.get("x")),
+                    _sqlite_float(raw.get("y")),
+                    _sqlite_float(raw.get("z")),
+                    _sqlite_float(raw.get("o")),
+                    _sqlite_float(raw.get("speed")),
+                    _sqlite_int(raw.get("condition_id")),
+                    _text_or_empty(raw.get("comments")),
+                ))
+                table_count += 1
+        counts[table] = table_count
+    return rows, counts
+
+
+def build_script_data(text: str) -> dict[str, list[tuple]]:
+    """Read every script table into plain tuples (frees the dump text)."""
+    script_rows, _counts = build_dbscript_rows(text)
+    _, texts = wotlk_dump.rows(text, "script_texts")
+    _, ai_rows = wotlk_dump.rows(text, "creature_ai_scripts")
+    _, random_rows = wotlk_dump.rows(text, "dbscript_random_templates")
+    _, spell_rows = wotlk_dump.rows(text, "spell_scripts")
+    return {
+        "dbscripts": script_rows,
+        "script_texts": [
+            (
+                _sqlite_int(row.get("entry")),
+                _text_or_empty(row.get("content_default")),
+                _sqlite_int(row.get("sound")),
+                _sqlite_int(row.get("type")),
+                _sqlite_int(row.get("language")),
+                _sqlite_int(row.get("emote")),
+                _sqlite_int(row.get("broadcast_text_id")),
+            )
+            for row in texts
+        ],
+        "creature_ai_scripts": [
+            (
+                _sqlite_int(row.get("id")),
+                _sqlite_int(row.get("creature_id")),
+                _sqlite_int(row.get("event_type")),
+                _sqlite_int(row.get("event_inverse_phase_mask")),
+                _sqlite_int(row.get("event_chance")),
+                _sqlite_int(row.get("event_flags")),
+                _sqlite_int(row.get("event_param1")),
+                _sqlite_int(row.get("event_param2")),
+                _sqlite_int(row.get("event_param3")),
+                _sqlite_int(row.get("event_param4")),
+                _sqlite_int(row.get("event_param5")),
+                _sqlite_int(row.get("event_param6")),
+                _sqlite_int(row.get("action1_type")),
+                _sqlite_int(row.get("action1_param1")),
+                _sqlite_int(row.get("action1_param2")),
+                _sqlite_int(row.get("action1_param3")),
+                _sqlite_int(row.get("action2_type")),
+                _sqlite_int(row.get("action2_param1")),
+                _sqlite_int(row.get("action2_param2")),
+                _sqlite_int(row.get("action2_param3")),
+                _sqlite_int(row.get("action3_type")),
+                _sqlite_int(row.get("action3_param1")),
+                _sqlite_int(row.get("action3_param2")),
+                _sqlite_int(row.get("action3_param3")),
+                _text_or_empty(row.get("comment")),
+            )
+            for row in ai_rows
+        ],
+        "dbscript_random_templates": [
+            (
+                _sqlite_int(row.get("id")),
+                _sqlite_int(row.get("type")),
+                _sqlite_int(row.get("target_id")),
+                _sqlite_int(row.get("chance")),
+            )
+            for row in random_rows
+        ],
+        "spell_scripts": [
+            (_sqlite_int(row.get("Id")), _text_or_empty(row.get("ScriptName")))
+            for row in spell_rows
+        ],
+    }
+
+
+def insert_script_data(con, data: dict[str, list[tuple]]) -> dict[str, int]:
+    """Load the pre-built script data into the world database."""
+    con.execute("DELETE FROM dbscripts")
+    con.execute("DELETE FROM script_texts")
+    con.execute("DELETE FROM creature_ai_scripts")
+    con.execute("DELETE FROM dbscript_random_templates")
+    con.execute("DELETE FROM spell_scripts")
+
+    counts: dict[str, int] = {}
+    con.executemany(
+        f"INSERT OR REPLACE INTO dbscripts({', '.join(_DBSCRIPT_COLUMNS)}) "
+        f"VALUES({', '.join('?' for _ in _DBSCRIPT_COLUMNS)})",
+        data["dbscripts"],
+    )
+    counts["dbscripts"] = len(data["dbscripts"])
+    con.executemany(
+        "INSERT OR REPLACE INTO script_texts(entry, content, sound, type,"
+        " language, emote, broadcast_text_id) VALUES(?,?,?,?,?,?,?)",
+        data["script_texts"],
+    )
+    counts["script_texts"] = len(data["script_texts"])
+    con.executemany(
+        "INSERT OR REPLACE INTO creature_ai_scripts("
+        "id, creature_id, event_type, event_inverse_phase_mask, event_chance,"
+        " event_flags, event_param1, event_param2, event_param3,"
+        " event_param4, event_param5, event_param6, action1_type,"
+        " action1_param1, action1_param2, action1_param3, action2_type,"
+        " action2_param1, action2_param2, action2_param3, action3_type,"
+        " action3_param1, action3_param2, action3_param3, comment)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        data["creature_ai_scripts"],
+    )
+    counts["creature_ai_scripts"] = len(data["creature_ai_scripts"])
+    con.executemany(
+        "INSERT OR REPLACE INTO dbscript_random_templates("
+        "id, type, target_id, chance) VALUES(?,?,?,?)",
+        data["dbscript_random_templates"],
+    )
+    counts["dbscript_random_templates"] = len(data["dbscript_random_templates"])
+    con.executemany(
+        "INSERT OR REPLACE INTO spell_scripts(spell_id, script_name)"
+        " VALUES(?,?)",
+        data["spell_scripts"],
+    )
+    counts["spell_scripts"] = len(data["spell_scripts"])
+    return counts
+
+
+def import_scripts(dump_path: str, db_path: str) -> dict[str, int]:
+    """Refresh only the script tables of an existing world database."""
+    import sqlite3
+
+    from src.world.creature import init_creature_db
+
+    init_creature_db(db_path)
+    text = wotlk_dump.read_dump(dump_path)
+    data = build_script_data(text)
+    _, menus = wotlk_dump.rows(text, "gossip_menu")
+    _, options = wotlk_dump.rows(text, "gossip_menu_option")
+    del text
+    con = sqlite3.connect(db_path)
+    try:
+        counts = insert_script_data(con, data)
+        # ``gossip_menu.script_id`` / ``gossip_menu_option.action_script_id``
+        # are loaded by the full import; keep them fresh here as well so the
+        # focused script refresh also enables the gossip hooks.
+        menu_scripts = [
+            (int(row.get("script_id") or 0), menu_id)
+            for menu_id, row in _choose_menu_rows(menus).items()
+        ]
+        con.executemany(
+            "UPDATE gossip_menus SET script_id = ? WHERE menu_id = ?",
+            menu_scripts)
+        option_scripts = [
+            (int(row.get("action_script_id") or 0), menu_id, option_index)
+            for (menu_id, option_index), row
+            in _choose_options(options).items()
+        ]
+        con.executemany(
+            "UPDATE gossip_options SET script_id = ?"
+            " WHERE menu_id = ? AND option_index = ?",
+            option_scripts)
+        counts["gossip_menu_scripts"] = sum(
+            1 for script_id, _menu in menu_scripts if script_id)
+        counts["gossip_option_scripts"] = sum(
+            1 for script_id, _menu, _index in option_scripts if script_id)
+        con.commit()
+        con.execute("PRAGMA optimize")
+    finally:
+        con.close()
+    print(f"imported {counts['dbscripts']:,} DB script rows, "
+          f"{counts['script_texts']:,} script texts, "
+          f"{counts['creature_ai_scripts']:,} AI scripts, "
+          f"{counts['gossip_menu_scripts']:,} gossip menu scripts")
+    return counts
+
+
+
 def import_vendors(dump_path: str, db_path: str) -> dict[str, int]:
     """Refresh only the vendor data of an existing world database.
 
@@ -1214,6 +1453,7 @@ def import_world(dump_path: str, db_path: str, clear: bool = True,
     creature_pool_tables = {t: wotlk_dump.rows(text, t)[1] for t in (
         "pool_creature", "pool_creature_template", "creature_spawn_entry",
         *SPAWN_GROUP_TABLES)}
+    script_data_rows = build_script_data(text)
     del text
 
     rune_cost_rows = read_rune_cost_dbc(rune_cost_dbc) if rune_cost_dbc else []
@@ -1258,7 +1498,10 @@ def import_world(dump_path: str, db_path: str, clear: bool = True,
 
     menu_rows = []
     for menu_id, row in sorted(_choose_menu_rows(raw_menus).items()):
-        menu_rows.append((menu_id, int(row.get("text_id") or 0)))
+        menu_rows.append((
+            menu_id, int(row.get("text_id") or 0),
+            int(row.get("script_id") or 0),
+        ))
     option_rows = []
     for (menu_id, option_index), row in sorted(_choose_options(raw_options).items()):
         action_menu = int(row.get("action_menu_id") or 0)
@@ -1275,6 +1518,7 @@ def import_world(dump_path: str, db_path: str, clear: bool = True,
             _text_or_empty(row.get("box_text")),
             action_menu,
             0,
+            int(row.get("action_script_id") or 0),
         ))
 
     npc_text_rows = build_npc_text_rows(
@@ -1329,13 +1573,15 @@ def import_world(dump_path: str, db_path: str, clear: bool = True,
         )
         con.executemany(template_sql, template_rows)
         con.executemany(
-            "INSERT OR REPLACE INTO gossip_menus(menu_id, text_id) VALUES(?,?)",
+            "INSERT OR REPLACE INTO gossip_menus(menu_id, text_id, script_id)"
+            " VALUES(?,?,?)",
             menu_rows,
         )
         con.executemany(
             "INSERT OR REPLACE INTO gossip_options("
             "menu_id, option_index, option_type, icon, coded, box_money, text, "
-            "box_text, action_menu_id, action_text_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "box_text, action_menu_id, action_text_id, script_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             option_rows,
         )
         con.executemany(NPC_TEXT_INSERT_SQL, npc_text_rows)
@@ -1491,6 +1737,7 @@ def import_world(dump_path: str, db_path: str, clear: bool = True,
             con, build_gameobject_pool_rows(gameobject_tables, go_spawns))
         counts["page_text"] = insert_page_text_rows(
             con, gameobject_tables.get("page_text"))
+        counts.update(insert_script_data(con, script_data_rows))
         # After the game object pools, which rewrite pool_templates.
         counts["creature_pool_members"] = insert_creature_pool_rows(
             con, *build_creature_pool_rows(creature_pool_tables, spawn_rows))
@@ -1526,6 +1773,9 @@ def import_world(dump_path: str, db_path: str, clear: bool = True,
         "gameobject_templates": counts["gameobject_templates"],
         "gameobject_spawns": counts["gameobject_spawns"],
         "creature_events": counts["creature_events"],
+        "dbscripts": counts.get("dbscripts", 0),
+        "script_texts": counts.get("script_texts", 0),
+        "creature_ai_scripts": counts.get("creature_ai_scripts", 0),
         "graveyard_locations": counts["graveyard_locations"],
         "graveyard_zones": counts["graveyard_zones"],
     }
@@ -1544,7 +1794,8 @@ def import_world(dump_path: str, db_path: str, clear: bool = True,
         f"{stats['gameobject_templates']:,} game object templates, "
         f"{stats['gameobject_spawns']:,} game object spawns, "
         f"{stats['graveyard_locations']:,} graveyard locations, "
-        f"{stats['creature_events']:,} world-event creatures "
+        f"{stats['creature_events']:,} world-event creatures, "
+        f"{stats['dbscripts']:,} DB script rows "
         f"in {time.time() - started:.1f}s"
     )
     print(
@@ -2293,6 +2544,9 @@ def main() -> None:
     parser.add_argument("--npc-text-only", action="store_true",
                         help="only refresh the gossip texts (npc_text and "
                              "npc_text_broadcast_text)")
+    parser.add_argument("--scripts-only", action="store_true",
+                        help="only refresh the DB scripts, script texts, "
+                             "creature AI scripts and spell scripts")
     args = parser.parse_args()
 
     from src.common.config import Config
@@ -2340,6 +2594,9 @@ def main() -> None:
         return
     if args.npc_text_only:
         import_npc_text(dump_path, db_path)
+        return
+    if args.scripts_only:
+        import_scripts(dump_path, db_path)
         return
 
     import_world(dump_path, db_path, clear=not args.keep_existing,

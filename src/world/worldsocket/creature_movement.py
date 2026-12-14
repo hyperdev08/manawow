@@ -8,6 +8,7 @@ import sqlite3
 from src.protocol.opcodes import Opcodes
 from src.world import creature
 from src.world import object_update
+from src.world import scripts as script_data
 
 from .constants import (
     IDLE_GEOMETRY_MOVES_PER_TICK,
@@ -242,6 +243,12 @@ class CreatureMovementMixin:
             wait_ms = max(0, int(node["wait_time"] or 0))
             state["wait_until"] = now + wait_ms / 1000.0
             state["path_index"] = (index + 1) % len(path)
+            script_id = (int(node["script_id"] or 0)
+                         if "script_id" in node.keys() else 0)
+            if script_id and hasattr(self, "_schedule_script"):
+                self._schedule_script(
+                    script_data.SCRIPT_TYPE_CREATURE_MOVEMENT, script_id,
+                    int(spawn["guid"]), 0)
             return
         if not self._idle_geometry_available():
             return

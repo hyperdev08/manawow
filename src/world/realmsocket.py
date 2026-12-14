@@ -36,6 +36,7 @@ from src.world.worldsocket.pets import PetsMixin
 from src.world.worldsocket.player_movement import PlayerMovementMixin
 from src.world.worldsocket.quests import QuestsMixin
 from src.world.worldsocket.runes import RunesMixin
+from src.world.worldsocket.scripts import ScriptsMixin
 from src.world.worldsocket.spells import SpellsMixin
 from src.world.worldsocket.stats import StatsMixin
 from src.world.worldsocket.summons import SummonsMixin
@@ -61,6 +62,7 @@ class WorldSocket(
     AurasMixin,
     DeathMixin,
     RunesMixin,
+    ScriptsMixin,
     SpellsMixin,
     CombatMixin,
     CreaturesMixin,
