@@ -47,6 +47,8 @@ uv run pytest -m "not slow"   # unit tests only
 
 CI runs the same suite on GitHub Actions (Python 3.11 and 3.13) for every push to `main` and every pull request.
 
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, testing and Ruff guidelines.
+
 Read [DOCUMENTATION.md](DOCUMENTATION.md) for:
 - Full feature list
 - Importing the CMaNGOS 3.3.5a world database
