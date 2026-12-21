@@ -1,0 +1,41 @@
+[project]
+name = "manawow"
+version = "0.1.0"
+description = "An experimental WoW 3.3.5a WotLK server emulator written in Python"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+    { name = "hyperdev08" },
+    { name = "MrRafha" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0.1",
+    "ruff>=0.17.8",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors (basic PEP 8)
+    "W",   # pycodestyle warnings
+    "F",   # Pyflakes (unused imports/variables, potential bugs)
+    "I",   # isort (import sorting)
+    "UP",  # pyupgrade (modern Python syntax)
+    "B",   # flake8-bugbear (common logic pitfalls in Python)
+]
+ignore = [
+    "E501", # line length (handled automatically by the formatter where possible)
+]
+
+[tool.ruff.format]
+quote-style = "double"
