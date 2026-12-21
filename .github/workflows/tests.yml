@@ -15,14 +15,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: requirements*.txt
 
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt
+        run: uv sync --dev --python ${{ matrix.python-version }}
 
       - name: Cache pinned CMaNGOS dump
         uses: actions/cache@v4
@@ -31,7 +34,7 @@ jobs:
           key: cmangos-5612dec4fd60
 
       - name: Generate world database
-        run: python tools/import_wotlk_db.py --db data/world.db --combined
+        run: uv run python tools/import_wotlk_db.py --db data/world.db --combined
 
       - name: Run tests
-        run: pytest -v
+        run: uv run pytest -v

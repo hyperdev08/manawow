@@ -79,7 +79,7 @@ A real 3.3.5a client can now log in, pick a character and **enter the world**:
 - Mount auras 78/32/207 set `UNIT_FIELD_MOUNTDISPLAYID`, apply the mounted run-speed bonus and send flight-speed updates; stealth/invisibility 16/17/18/19 are tracked as modifier state for client auras
 - Misc effects: Power Drain (8) drains power and energizes the caster, Leap (29) uses the cast destination, Jump (41) moves next to its target, Reputation (103) updates the character reputation map, Pull Towards (124) drags a target in front of the caster, and Energize % (137) restores a percentage of maximum power
 - Learn Pet Spell (57) adds the triggered spell to the active pet's spell list and action bar, Create Tamed Pet (153) summons the entry as a permanent pet, Sanctuary (79) leaves combat and clears threat, Add Honor (45) updates the honor pool, and Unlearn Specialization (133) removes the trigger spell from the spellbook and sends `SMSG_REMOVED_SPELL`
-- `python tools/spell_coverage.py` audits every imported spell against the implemented effect/aura families and prints unsupported families with example spells; the current dataset has 50,889 templates and 37,886 fully covered spells
+- `uv run python tools/spell_coverage.py` audits every imported spell against the implemented effect/aura families and prints unsupported families with example spells; the current dataset has 50,889 templates and 37,886 fully covered spells
 - Melee auto-attack, weapon damage/delay, creature aggro + chase + leash AI (a creature evades when its victim is more than 60 yards from the spawn, `Creature::CanCreatureAttack`; its own position does not count, so low-health humanoids can flee without resetting), creature melee, death, respawn, XP and level-up
 - `SMSG_SPELL_START` / `SMSG_SPELL_GO` / `SMSG_CAST_FAILED` with miss/crit flags
 - `SMSG_SPELLHEALLOG`, `SMSG_SPELLENERGIZELOG`, `SMSG_LOG_XPGAIN` and `SMSG_LEVELUP_INFO`
@@ -198,7 +198,7 @@ A real 3.3.5a client can now log in, pick a character and **enter the world**:
 
 ### Terrain, line of sight and wayfinding
 - Client collision data lives under `worldserver.client_data` (default `./data/client`) and is **not** committed because the full 3.3.5a extract is several gigabytes. Populate it with:
-  - `python tools/fetch_client_data.py --preset starter` for Northshire/Elwynn (map 0, tile 48,32 +/- 2)
+  - `uv run python tools/fetch_client_data.py --preset starter` for Northshire/Elwynn (map 0, tile 48,32 +/- 2)
   - `--map N --tile X,Y`, `--map N --around X,Y --radius N`, or `--map N --all-map`
   - `--source` selects another mirror with the same layout; the default is the public `Torrer/TrinityCore-3.3.5-data` 3.3.5a extract
 - The server never downloads data at runtime. If the directory is empty or a tile is missing, LOS returns clear and pathfinding falls back to the previous straight-line movement.
@@ -220,10 +220,10 @@ A real 3.3.5a client can now log in, pick a character and **enter the world**:
 - Corpse money uses the real `creature_template.MinLootGold` / `MaxLootGold` values imported from CMaNGOS (no synthetic level-based coins)
 - `CMSG_LOOT`, `CMSG_AUTOSTORE_LOOT_ITEM`, `CMSG_LOOT_MONEY`, `CMSG_LOOT_RELEASE`
 - Quest items (negative `ChanceOrQuestChance`) only drop for a player with an active, unfinished quest that needs them
-- Drop chances are stored as floats (`0.5`, `6.4011`...); refresh the loot tables of an older `world.db` with `python tools/import_wotlk_db.py --loot-only`
+- Drop chances are stored as floats (`0.5`, `6.4011`...); refresh the loot tables of an older `world.db` with `uv run python tools/import_wotlk_db.py --loot-only`
 
 ### Quests
-- `quest_templates` (9,086 quests), `creature_quest_starters` / `creature_quest_enders` (from `creature_questrelation` / `creature_involvedrelation`) and `areatrigger_quests` (from `areatrigger_involvedrelation`) imported from CMaNGOS; an existing `world.db` gets them with `python tools/import_wotlk_db.py --quests-only`
+- `quest_templates` (9,086 quests), `creature_quest_starters` / `creature_quest_enders` (from `creature_questrelation` / `creature_involvedrelation`) and `areatrigger_quests` (from `areatrigger_involvedrelation`) imported from CMaNGOS; an existing `world.db` gets them with `uv run python tools/import_wotlk_db.py --quests-only`
 - Rules and packet builders live in `src/world/quests.py` (socket-free), handlers in `src/world/worldsocket/quests.py`
 - Quest giver markers: `CMSG_QUESTGIVER_STATUS_QUERY` / `CMSG_QUESTGIVER_STATUS_MULTIPLE_QUERY` answer with the 3.3.5 dialog status (yellow/grey "!" and "?"); statuses are re-sent after accepting, abandoning, progressing or turning in a quest
 - `CMSG_QUESTGIVER_HELLO` and `CMSG_GOSSIP_HELLO`: quests are appended to the gossip window; a giver whose menu has no options opens the quest list, or the single quest directly (`Player::SendPreparedQuest`)
@@ -245,7 +245,7 @@ A real 3.3.5a client can now log in, pick a character and **enter the world**:
 - `CMSG_SELL_ITEM` for backpack items at `sell_price`, whole or partial stacks
 - Hidden from the list: other-faction items and bind-on-pickup gear for other classes
 - Not implemented yet: honor/token prices (`ExtendedCost`, those items are hidden), buyback, repair, reputation discounts, `condition_id`
-- Upgrade an existing `world.db` with `python tools/import_wotlk_db.py --vendors-only`
+- Upgrade an existing `world.db` with `uv run python tools/import_wotlk_db.py --vendors-only`
 
 ### Spell trainers
 - `npc_trainer` (18,146 rows), shared `npc_trainer_template` (2,812 rows), `trainer_greeting` (698 rows) and the `TrainerType`/`TrainerSpell`/`TrainerClass`/`TrainerRace`/`TrainerTemplateId` columns of `creature_templates` are imported from CMaNGOS. All four trainer types are handled: class, mount, tradeskill and pet trainers, including the shared template lists used by 421 creatures
@@ -253,7 +253,7 @@ A real 3.3.5a client can now log in, pick a character and **enter the world**:
 - `SMSG_TRAINER_LIST` uses the 3.3.5a 38-byte row layout (spell, green/red/gray state, cost, primary-profession flag, required level/skill/value and three required abilities), the CMaNGOS greeting text and the list-derived trainer type
 - `CMSG_TRAINER_BUY_SPELL` validates the row, state, level, skill, ability and rank-chain prerequisites, charges the listed copper cost, sends the trainer/player visual effects, `SMSG_LEARNED_SPELL`/`SMSG_SUPERCEDED_SPELL` and `SMSG_TRAINER_BUY_SUCCEEDED`. Profession and riding wrappers (`SPELL_EFFECT_LEARN_SPELL` plus `SPELL_EFFECT_SKILL_STEP`) learn the real spell and update the character's skill line (Apprentice 75 ... Grand Master 450), persisted in `character_skills` and included in the player skill array. Weapon/armour proficiency spells send and persist the merged mask (`character_proficiencies`), re-sent on every login
 - Not implemented yet: reputation price discounts, the two-primary-profession slot limit, GM trainer overrides, `condition_id` rows and pet-talent training (`TRAINER_TYPE_PETS` has no spell rows in CMaNGOS; the talent window is separate)
-- Upgrade an existing `world.db` with `python tools/import_wotlk_trainers.py`
+- Upgrade an existing `world.db` with `uv run python tools/import_wotlk_trainers.py`
 
 ### Game objects
 - `gameobject_templates` (19,555) and `gameobject_spawns` (100,337) imported from CMaNGOS `gameobject_template` / `gameobject`, with `gameobject_addon` start states and animation progress and `gameobject_spawn_entry` for spawns without a fixed entry
@@ -271,18 +271,18 @@ A real 3.3.5a client can now log in, pick a character and **enter the world**:
 - Quest-starting items (`item_template.startquest`, 385 items): `CMSG_USE_ITEM` opens the quest; the item is used up on accept unless the quest asks for it. Other item use (potions, food, hearthstone) is item spell casting (#11)
 - CMaNGOS `spawn_group` limits (`MaxCount`, groups without a `WorldState` condition) are imported as pools for both objects and creatures
 - Not usable yet: traps, spell casters, meeting stones, fishing, summoned objects
-- Upgrade an existing `world.db` with `python tools/import_wotlk_db.py --gameobjects-only`
+- Upgrade an existing `world.db` with `uv run python tools/import_wotlk_db.py --gameobjects-only`
 
 ### Creature pools
 - `pool_creature`, `pool_creature_template` and `spawn_group` (with `MaxCount`, no `WorldState`) limit how many spawns of a group exist at once: rare spawns such as Gruff Swiftbite or Fedfennel show at one of their spawn points instead of all of them (715 pooled creatures)
 - Pools are loaded once per server, off the event loop, and filter the creature visibility scans
-- Refresh with `python tools/import_wotlk_db.py --pools-only` (creature and object pools)
-- Spawns stored with `id = 0` take their entry from `creature_spawn_entry` / `gameobject_spawn_entry` or, inside a spawn group, from `spawn_group_entry` (chosen once per guid at import, so it is reproducible): 5,650 creatures and 3,136 objects that used to be skipped. Add them to an existing `world.db` with `python tools/import_wotlk_db.py --spawn-entries-only` (creatures; `--gameobjects-only` for objects)
+- Refresh with `uv run python tools/import_wotlk_db.py --pools-only` (creature and object pools)
+- Spawns stored with `id = 0` take their entry from `creature_spawn_entry` / `gameobject_spawn_entry` or, inside a spawn group, from `spawn_group_entry` (chosen once per guid at import, so it is reproducible): 5,650 creatures and 3,136 objects that used to be skipped. Add them to an existing `world.db` with `uv run python tools/import_wotlk_db.py --spawn-entries-only` (creatures; `--gameobjects-only` for objects)
 - Not handled yet: `spawn_group` world-state conditions (day/night RP groups keep spawning)
 
 ### World events
 - There is no event calendar yet, so the world is shown with no world event active: creatures and objects that only spawn during an event (`game_event_creature` / `game_event_gameobject` with a positive event: Darkmoon Faire, Midsummer, Hallow's End, Winter Veil, the Arena Tournament realm NPCs...) are hidden; spawns removed during an event (negative event) stay
-- The links are stored in `creature_events` / `gameobject_events`; refresh them with `python tools/import_wotlk_db.py --events-only`
+- The links are stored in `creature_events` / `gameobject_events`; refresh them with `uv run python tools/import_wotlk_db.py --events-only`
 
 ### Chat + emotes
 - `CMSG_MESSAGECHAT` / `SMSG_MESSAGECHAT`: `/say`, `/yell`, `/whisper`, `/me` (emote)
@@ -293,21 +293,39 @@ Two accounts can see each other spawn, move, and despawn, with equipment updates
 
 ## Quick setup
 
+### Prerequisites
+
+Dependencies and the Python toolchain are managed with [uv](https://docs.astral.sh/uv/). `pyproject.toml` declares the runtime dependencies (`pyyaml`), the `dev` dependency group (`pytest`, `ruff`) and the `ruff` configuration; `uv.lock` pins exact versions and `.python-version` pins Python 3.11.
+
+```bash
+uv sync   # creates .venv, installs the pinned Python and all dependencies
+```
+
+All commands below use `uv run`, so they run inside that environment. The old `requirements.txt` / `requirements-dev.txt` files were removed.
+
 ### Required tools
 
 ```bash
-python tools/create_test_account.py TEST TEST
+uv run python tools/create_test_account.py TEST TEST
 ```
 
 ### Starting the servers
 
 ```bash
 # Combined (recommended):
-python run_servers.py
+uv run python run_servers.py
 
 # Or separately:
-python run_auth.py
-python run_world.py
+uv run python run_auth.py
+uv run python run_world.py
+```
+
+### Running the tests
+
+```bash
+uv sync --dev              # installs the dev group (pytest, ruff)
+uv run pytest              # unit tests + end-to-end protocol self-test
+uv run pytest -m "not slow"  # unit tests only
 ```
 
 ### Finding event-loop stalls
@@ -315,8 +333,8 @@ python run_world.py
 Every session runs on one asyncio loop, so a blocking call freezes all players at once. Start the servers with the stall watchdog to find them:
 
 ```bash
-python run_servers.py --watchdog        # report stalls of 1 s or more
-python run_servers.py --watchdog 0.25   # or pick the threshold
+uv run python run_servers.py --watchdog        # report stalls of 1 s or more
+uv run python run_servers.py --watchdog 0.25   # or pick the threshold
 ```
 
 Each stall is appended to `logs/stalls.log` with the stack of the loop thread at that moment (the line that is blocking, repeated every 2 s while it lasts) and its total duration once the loop answers again. The worldserver log gets a one-line warning per stall. `run_world.py` takes the same flag.
@@ -339,8 +357,8 @@ logging:
 ### Stopping the servers
 
 ```bash
-python tools/stop_servers.py          # stops this project's run_*.py processes
-python tools/stop_servers.py --force  # kill whatever owns the port
+uv run python tools/stop_servers.py          # stops this project's run_*.py processes
+uv run python tools/stop_servers.py --force  # kill whatever owns the port
 ```
 
 ### Database initialization
@@ -356,10 +374,10 @@ locally:
 
 ```bash
 # Create the auth/character schemas and an empty world schema
-python tools/init_db.py
+uv run python tools/init_db.py
 
 # Build the world bank from the pinned CMaNGOS dump
-python tools/import_wotlk_db.py
+uv run python tools/import_wotlk_db.py
 ```
 
 `data/world.db` is generated, not committed: it is reproducible because
@@ -370,7 +388,7 @@ regenerating the world bank never touches player data.  A legacy combined
 characters, items, spells and quest logs it contains are copied into
 `data/characters.db`, and the old file is left untouched.
 
-The worldserver also creates and migrates the character, creature and spell tables when it starts, so a checkout made before a schema addition still works without re-running `init_db.py`.  The GitHub Actions test workflow caches the pinned dump and runs `python tools/import_wotlk_db.py --db data/world.db --combined`; the unit tests use that single-file layout, while a normal server still splits characters into `data/characters.db`.  Tests that need the generated world bank skip automatically when it is absent.
+The worldserver also creates and migrates the character, creature and spell tables when it starts, so a checkout made before a schema addition still works without re-running `init_db.py`.  The GitHub Actions test workflow caches the pinned dump and runs `uv run python tools/import_wotlk_db.py --db data/world.db --combined`; the unit tests use that single-file layout, while a normal server still splits characters into `data/characters.db`.  Tests that need the generated world bank skip automatically when it is absent.
 
 ### Downloading terrain, VMaps and MMaps
 
@@ -378,11 +396,11 @@ Real line of sight and wayfinding need the client extracts, which are too large 
 
 ```bash
 # Northshire/Elwynn starter area (map 0, tile 48,32 +/- 2 tiles)
-python tools/fetch_client_data.py --preset starter
+uv run python tools/fetch_client_data.py --preset starter
 
 # Custom area or an entire map (the whole map is several hundred MB)
-python tools/fetch_client_data.py --map 0 --around -8955,-132 --radius 4
-python tools/fetch_client_data.py --map 0 --all-map
+uv run python tools/fetch_client_data.py --map 0 --around -8955,-132 --radius 4
+uv run python tools/fetch_client_data.py --map 0 --all-map
 ```
 
 The default mirror is a public 3.3.5a extract; `--source` accepts another mirror with the same `maps/`, `vmaps/`, `mmaps/` layout.  Stop and restart the worldserver after populating a new area so tile caches start clean.  Missing tiles are safe: the server logs nothing and falls back to clear LOS/straight-line movement for that tile.
@@ -396,15 +414,15 @@ so every checkout generates the same world bank:
 
 ```bash
 # Stop the worldserver first.  The dump is downloaded and verified once.
-python tools/import_wotlk_db.py
+uv run python tools/import_wotlk_db.py
 
 # Optional client DBCs that are not part of the SQL dump:
-python tools/import_wotlk_db.py \
+uv run python tools/import_wotlk_db.py \
     --rune-cost-dbc "C:\path\to\client\DBFilesClient\SpellRuneCost.dbc" \
     --spell-duration-dbc "C:\path\to\client\DBFilesClient\SpellDuration.dbc"
 
 # Offline machine: download WoTLKDB_*.sql.gz yourself and pass it explicitly.
-python tools/import_wotlk_db.py --dump C:\path\to\WoTLKDB_1_9_14092.sql.gz
+uv run python tools/import_wotlk_db.py --dump C:\path\to\WoTLKDB_1_9_14092.sql.gz
 ```
 
 The pinned commit/file/hash live at the top of `tools/import_wotlk_db.py`
@@ -431,8 +449,8 @@ If the client is on another machine, set `authserver.realm_address` to the serve
 On a clean 3.3.5a install, friendly nameplates are off. Run this once for every client folder:
 
 ```bash
-python tools/apply_client_settings.py "C:\path\to\client"
-python tools/apply_client_settings.py --search   # patch every client under Desktop/Documents
+uv run python tools/apply_client_settings.py "C:\path\to\client"
+uv run python tools/apply_client_settings.py --search   # patch every client under Desktop/Documents
 ```
 
 This writes `realmlist.wtf` and the nameplate CVars into `WTF/Config.wtf`:
@@ -455,7 +473,7 @@ The bundled addon ensures nameplate CVars stay enabled after entering the world:
 `tools/protocol_selftest.py` starts both servers in-process against temporary databases and simulates full client sessions:
 
 ```bash
-python tools/protocol_selftest.py
+uv run python tools/protocol_selftest.py
 ```
 
 Expected final line:
@@ -467,8 +485,8 @@ Expected final line:
 Smoke tests:
 
 ```bash
-python tools/protocol_selftest.py  # creature AI, runes, idle movement, summons
-python tools/summon_smoke.py       # pets/guardians against the real world DB
+uv run python tools/protocol_selftest.py  # creature AI, runes, idle movement, summons
+uv run python tools/summon_smoke.py       # pets/guardians against the real world DB
 ```
 
 ## Layout
@@ -491,6 +509,9 @@ wow335a-pyserver/
 │   ├── protocol_selftest.py
 │   ├── summon_smoke.py
 │   └── stop_servers.py
+├── pyproject.toml   # project metadata, dependencies and ruff config
+├── uv.lock          # locked dependency versions
+├── .python-version  # pinned Python version (3.11)
 └── src/
     ├── auth/      # authserver + realm list
     ├── common/    # config, logging, utils
